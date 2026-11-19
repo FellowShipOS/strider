@@ -22,9 +22,21 @@ Caja (the maintained fork of GNOME 2 Nautilus) was offered and not chosen.
 
 | Question | Decision |
 | --- | --- |
-| Drives and shares | **GIO / GVfs**, as Nemo and the GTK dialogs use. The desktop image lists `gvfs-backends`, `gvfs-fuse` and `udisks2` itself so they stay when Nemo goes |
+| Drives and shares | **GIO / GVfs**, as Nemo and the GTK dialogs use. The desktop image lists `gvfs-backends`, `gvfs-fuse`, `udisks2`, `polkitd`, `avahi-daemon` and `libnss-mdns` itself (the 1.0 image had none of the network pieces) |
 | Saved share passwords | **Session only for now.** "Remember until you log out" works; "Remember forever" is shown greyed, waiting for the login keyring |
 | Finding a FellowshipNAS | **The NAS advertises itself**: `fellowship-nas-smb` ships an Avahi service, `_fellowship-nas._tcp` (port 445, `admin-port=443`), and Strider lists those machines first under Network |
+
+### Decisions after milestone 3 (Chris, 2026-11-19)
+
+| Question | Decision |
+| --- | --- |
+| Bookmarks | **Read and write the standard GTK bookmarks file** (`~/.config/gtk-3.0/bookmarks`), so the file dialogs and Strider agree |
+| Tabs | **In**: Ctrl+T opens a tab, as Nautilus 2.24 had them |
+| Network drives | **Connect to a share and bookmark it** for easy access later; the bookmark lives in the same bookmarks file |
+| Share passwords | Unchanged: remember for the session; "Remember forever" stays unavailable until the desktop keyring exists |
+| Order of work | First the real SMB, USB and NAS discovery tests in a VM, and fixes for what they find. Then **search**, **Properties for drives and shares**, and **Extract Here / Compress…** |
+| Deferred until Chris asks | Spatial mode, compact view, the Notes and Emblems panes |
+| Nemo | **Stays in the image** until Chris has toured Strider in a fresh VM and approved the replacement |
 
 ## The behaviour to match
 
@@ -145,9 +157,15 @@ opens a folder and closes the one you came from.
    USB drives and disks (mount, eject), Computer, Network with FellowshipNAS
    machines first, Connect to Server, share passwords, Open With and the
    Permissions tab (below).
-4. **The rest of old Nautilus.** Spatial mode, compact view, Tree, History,
-   Notes and Emblems panes, search, thumbnails.
-5. **Replace Nemo** in the image once Files covers everyday use.
+4. **Everyday gaps** — *built 2026-11-19* (`tests/strider-m4.sh`; shares
+   and USB in VMs). Bookmarks (read and written), tabs, bookmarking a
+   connected share, search, Properties for drives and shares, Extract Here
+   and Compress… (below).
+5. **Replace Nemo** once Chris has toured Strider in a fresh VM and approved
+   it.
+
+Deferred until Chris asks for them: spatial mode, compact view, the Tree,
+History, Notes and Emblems panes.
 
 ## Where milestone 1 stands (2026-11-18)
 
@@ -281,16 +299,8 @@ Known limits of milestone 2:
   last changed. Changes apply at once and each is **undoable**, including
   applying to everything inside a folder (one Ctrl+Z). Someone who isn't the
   owner sees the settings in words with the reason they can't change them.
-- **Not built or not checked here**:
-  - Opening, mounting and disconnecting real shares, and the password
-    prompt answering a real server: this machine has no GVfs network
-    backends (`gvfs-backends`) or FUSE bridge (`gvfs-fuse`). The test shows
-    the password prompt with a test-only hook and checks that opening a
-    share reports the missing backend; the real round trip waits for the VM
-    or the Dell, where the image has both.
-  - Mounting and ejecting a USB drive: needs a drive (or a VM with one).
-  - "Remember forever" for passwords: waits for the login keyring.
-  - Properties of a share or drive's own entry in Computer and Network.
+- **Checked in VMs (2026-11-19)**, below. Still not built: "Remember
+  forever" for passwords (waits for the login keyring).
 
 `tests/strider-net.sh` runs eight steps in a nested session: Computer;
 Network finding a test NAS advert (published on the loopback interface
@@ -298,6 +308,99 @@ only, so it never reaches the network); opening it; Connect to Server; the
 password prompt; Open With with "remember"; the execute checkbox and an
 access level, undone and redone on disk; and a folder applying its
 permissions to what's inside, undone in one step.
+
+### Checked against a real NAS and a USB stick (2026-11-19)
+
+`desktop/tests/vm-strider.py` in fellowshipos boots the desktop image
+and an installed FellowshipNAS in two VMs on a private network segment
+(QEMU's socket multicast on 127.0.0.1, so nothing reaches the real
+network). The NAS has a mirrored pool, a user and an SMB share; the
+desktop image now carries GVfs's backends, its FUSE bridge, Avahi and
+polkit. Seen working there:
+
+- **Network** lists the NAS by its `_fellowship-nas._tcp` advert, and
+  `nas-verify.local` resolves over mDNS.
+- **The NAS** asks for a password (the real prompt, from the server),
+  then lists its shares; **a share** opens through the FUSE bridge as an
+  ordinary folder ("docs on nas-verify.local") and appears in the side
+  pane with Disconnect.
+- **Copying onto the share** works; **undo** asks first, because a share
+  has no Trash (below).
+- **"Remember until you log out"** keeps the password in
+  `$XDG_RUNTIME_DIR/strider/passwords.json` (mode 0600) and a later mount
+  used it without asking.
+- **Bookmarking** the share (Ctrl+D) writes `smb://…/docs/` to the GTK
+  file; after **Disconnect**, the bookmark connects it again.
+- **Properties** of the share (Windows share, address, `cifs`, space used
+  and free from the NAS) and of the **USB stick** (removable drive,
+  `/dev/sda`, ext4, space).
+- **The USB stick** appears under Devices when plugged in, mounts when
+  clicked, and **Eject** unmounts it and steps the window out to Computer.
+
+What the VMs found, all fixed:
+
+| Found | Fix |
+| --- | --- |
+| Opening Network waited for GVfs's own network listing, which on a network with nothing answering Windows browsing never comes | Network shows FellowshipNAS machines at once, says it's looking for others, and after 12 s says none answered |
+| The GIO thread checked a place's FUSE folder with an ordinary `stat`; for a backend that doesn't answer, that blocked the thread and every later request | GIO's own asynchronous answer says what a place is; nothing on that thread touches FUSE paths |
+| After a share mounted, nothing more came back | GVfs finishes some work on GLib's default main context, which nothing ran; the GIO thread now runs that context |
+| …which let GIO's default "unhandled" reply answer every password prompt before the person could ("Invalid argument") | Strider's handlers stop GIO's default ones, as GTK's dialogs do |
+| A prompt stayed up after its mount had failed | A failed mount closes its questions |
+| Copying onto a share failed: GVfs's FUSE bridge can't `chmod` | A copy that can't keep Unix permissions is still whole, as in Nautilus |
+| Moving to the Trash and undoing a copy on a share failed: a share has no Trash | Both ask first: "can't go to the Trash; delete permanently?", saying it can't be undone (or redone) |
+| A USB stick wouldn't open: "not authorized" | The image lacked polkit's daemon; `polkitd` is in the desktop package list |
+| Bookmarks sat below Connect to Server, out of sight | They sit under Places, as old Nautilus had them |
+
+Also found, not Strider's: the NAS's Samba only allows its LAN subnet
+(`fnas lan set`), and the test setup has to set it to the test segment.
+The 1.0 desktop image had none of GVfs's network backends, FUSE bridge or
+Avahi: Nemo didn't pull them in, and `build.sh` lost the desktop package
+between images when building NAS and desktop together.
+
+## Milestone 4: everyday gaps (2026-11-19)
+
+Chris's order after milestone 3. `tests/strider-m4.sh` runs them in a
+nested session.
+
+- **Bookmarks** (`bookmarks.rs`): the GTK bookmarks file is read and
+  written, so the file dialogs, Nemo and Strider agree. Ctrl+D bookmarks
+  the place shown (a share by its `smb://` address, never its FUSE
+  folder); Ctrl+B is old Nautilus's Edit Bookmarks: the list, the chosen
+  one's name and location, Up, Down and Remove. Every change is saved at
+  once and undoable; a change made by another program meanwhile isn't
+  overwritten by an undo. Bookmarks show under Places and in the
+  Bookmarks menu; a share's bookmark connects it, asking for the password
+  if it isn't remembered.
+- **Network drives**: Connect to Server has old Nautilus's "Add bookmark"
+  and "Bookmark name"; the bookmark is added once the share has opened, so
+  a typo doesn't leave one that goes nowhere.
+- **Tabs** (`tabs.rs`): Ctrl+T opens the place shown in a new tab, Ctrl+W
+  closes a tab (the window with its last), Ctrl+Page Up and Page Down step
+  through them, Alt+1…9 jumps, and a folder's right-click menu has Open in
+  New Tab and Open in New Window. The tab bar appears once there are two;
+  a middle click closes a tab. Tabs behind keep their place, history,
+  selection and scroll, and are read again when brought forward.
+- **Search** (`search.rs`): Ctrl+F, Go ▸ Search for Files… or the toolbar
+  put a search field where the location bar was. Enter looks through the
+  folder shown and everything below it for names holding every word typed;
+  results stream in, with a Location column, and are ordinary files. It
+  skips hidden folders unless hidden files are shown, doesn't follow links
+  to folders, stays out of `/proc`, `/sys`, `/dev` and shares (unless it
+  started in one), and stops at 5,000. Escape, Back or Done ends it; Stop
+  stops it.
+- **Properties for drives and shares** (`placeprops.rs`): from a drive or
+  share's right-click in the side pane, or Properties on one in Computer or
+  Network: type, location or address, device, file system, and a bar of
+  space used, free and total, with Open and Eject or Disconnect.
+- **Extract Here and Compress…** (`archive.rs`), Strider's own rather than
+  Engrampa's: the image's archivers do the work (`tar`, `7z`, `zip`).
+  Extract Here unpacks beside the archive through a hidden folder, keeping
+  one top-level item as it is or putting several in a folder named after
+  the archive, never overwriting. Compress… asks the name and kind (.zip,
+  .tar.xz, .tar.gz, .7z). Both show progress, can be cancelled, and undo
+  moves what they made to the Trash.
+- **Stop** (toolbar, View menu, Escape) now stops a place GIO hasn't
+  answered for, or a search.
 
 ## Thumbnails (2026-11-18)
 
@@ -336,19 +439,14 @@ view.
   like the tree on the dock. Files keep the icon theme's type icons; Trash keeps its trash can.
 - **Bookmarks**: Ctrl+D and the Bookmarks menu say "Bookmarks aren't
   available yet"; the GTK bookmarks file is read, never written.
+  (Superseded 2026-11-19: the file is read and written.)
 - **Thumbnails**: built 2026-11-18 (below). **Tabs**: still left for a
-  later walkthrough.
+  later walkthrough. (Decided 2026-11-19: in, with Ctrl+T.)
 - **Alt+Up** in a nested session belongs to the compositor; Backspace goes up
   there, and that's enough for testing.
 
 ## Open questions for Chris
 
-- **Bookmarks**: read and write the standard bookmarks file
-  (`~/.config/gtk-3.0/bookmarks`), so they match the GTK file dialogs and
-  Nemo? It's the person's own list, not another desktop's settings.
-- **Thumbnails**: use the shared freedesktop thumbnail cache
-  (`~/.cache/thumbnails`), as every file manager does?
-- **Tabs**: Nautilus 2.24 added tabs (Ctrl+T). In, or left out as not part of
-  the classic feel?
-- **Toolbar and pane icons**: Chris's line style. A short art list would follow
-  once milestone 1's toolbar is settled.
+None open. Bookmarks, tabs, thumbnails, network drives and passwords were
+decided (above); the toolbar and pane icons are Chris's gold line icons in
+`assets/icons/files/`.

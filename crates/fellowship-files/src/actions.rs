@@ -57,6 +57,12 @@ pub enum Action {
     OpenWithCancel,
     /// From Properties' Open With tab: this app opens the type from now on.
     SetDefaultApp(String),
+    ExtractHere,
+    CompressOpen,
+    CompressName(String),
+    CompressFormat(crate::archive::Format),
+    CompressCreate,
+    CompressCancel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -87,6 +93,11 @@ pub enum Direction {
 pub enum Confirm {
     Delete(Vec<PathBuf>),
     EmptyTrash(Vec<PathBuf>),
+    /// Move to Trash where there's none (a share): delete for good instead?
+    NoTrash(Vec<PathBuf>),
+    /// Undo would trash what it made, where there's no Trash: delete it
+    /// for good instead? (What it was made from is untouched.)
+    UndoNoTrash(Vec<PathBuf>, &'static str),
 }
 
 pub struct ConflictPrompt {
@@ -172,6 +183,11 @@ impl Files {
         Task::run(rx, |e| Message::Act(Action::Op(e)))
     }
 
+    /// Something done here, for Undo.
+    pub fn remember_record(&mut self, record: Record) {
+        self.remember(record, Direction::Do);
+    }
+
     fn remember(&mut self, record: Record, direction: Direction) {
         match direction {
             Direction::Do => {
@@ -197,7 +213,14 @@ impl Files {
         let changes_files = matches!(
             action,
             Action::NewFolder | Action::StartRename | Action::Copy | Action::Cut | Action::Paste | Action::Trash | Action::Delete | Action::Restore | Action::Properties
+                | Action::ExtractHere | Action::CompressOpen
         );
+        // Properties of a drive, share or server listed in Computer or Network.
+        if matches!(action, Action::Properties) && self.is_remote() {
+            if let Some(path) = self.selected_paths().first().cloned() {
+                return self.place_properties(crate::placeprops::Of::Place(path));
+            }
+        }
         if changes_files && self.is_remote() {
             let why = self.remote_note.clone().unwrap_or_else(|| NOT_HERE.to_string());
             self.notice(why);
@@ -307,6 +330,10 @@ impl Files {
                 if self.in_trash() {
                     return self.act(Action::Delete);
                 }
+                if paths.iter().any(|p| !trash::has_trash(p)) {
+                    self.confirm = Some(Confirm::NoTrash(paths));
+                    return Task::none();
+                }
                 self.run_job(Job::Trash(paths), Direction::Do)
             }
             Action::Delete => {
@@ -333,11 +360,24 @@ impl Files {
                 Task::none()
             }
             Action::Confirm(yes) => match self.confirm.take() {
-                Some(Confirm::Delete(paths) | Confirm::EmptyTrash(paths)) if yes => self.run_job(Job::Delete(paths), Direction::Do),
+                Some(Confirm::Delete(paths) | Confirm::EmptyTrash(paths) | Confirm::NoTrash(paths)) if yes => self.run_job(Job::Delete(paths), Direction::Do),
+                Some(Confirm::UndoNoTrash(paths, _)) if yes => {
+                    // The undo record is used up: deleted for good can't be redone.
+                    self.undo.pop();
+                    self.run_job(Job::Delete(paths), Direction::Undo)
+                }
                 _ => Task::none(),
             },
-            Action::Undo => match self.undo.pop() {
-                Some(record) => self.run_job(Job::Reverse(record), Direction::Undo),
+            Action::Undo => match self.undo.last() {
+                Some(record) if !undo_has_trash(record).is_empty() => {
+                    let paths = undo_has_trash(record);
+                    self.confirm = Some(Confirm::UndoNoTrash(paths, record.label()));
+                    Task::none()
+                }
+                Some(_) => {
+                    let record = self.undo.pop().unwrap();
+                    self.run_job(Job::Reverse(record), Direction::Undo)
+                }
                 None => {
                     self.notice("There's nothing to undo.");
                     Task::none()
@@ -351,6 +391,60 @@ impl Files {
                 }
             },
             Action::Op(event) => self.op_event(event),
+            Action::ExtractHere => {
+                let archives: Vec<PathBuf> = self.selected_paths().into_iter().filter(|p| !p.is_dir() && crate::archive::is_archive(&p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())).collect();
+                if archives.is_empty() || self.in_trash() {
+                    self.notice("Choose an archive (a .zip, .tar.gz, .7z\u{2026}) to extract.");
+                    return Task::none();
+                }
+                self.run_job(Job::Extract(archives), Direction::Do)
+            }
+            Action::CompressOpen => {
+                let sources = self.selected_paths();
+                if sources.is_empty() || self.in_trash() {
+                    self.notice("Choose what to compress first.");
+                    return Task::none();
+                }
+                let first_parent = sources[0].parent().map(Path::to_path_buf);
+                if sources.iter().any(|p| p.parent().map(Path::to_path_buf) != first_parent) {
+                    self.notice("Compress items from one folder at a time.");
+                    return Task::none();
+                }
+                self.compress = Some(crate::archive::CompressForm::new(sources));
+                Task::batch([iced::widget::operation::focus(crate::archive::COMPRESS_ID), iced::widget::operation::select_all(crate::archive::COMPRESS_ID)])
+            }
+            Action::CompressName(v) => {
+                if let Some(f) = &mut self.compress {
+                    f.name = v;
+                    f.error = None;
+                }
+                Task::none()
+            }
+            Action::CompressFormat(fmt) => {
+                if let Some(f) = &mut self.compress {
+                    f.format = fmt;
+                    f.error = None;
+                }
+                Task::none()
+            }
+            Action::CompressCreate => {
+                let Some(f) = &mut self.compress else { return Task::none() };
+                match f.target() {
+                    Ok(target) => {
+                        let job = Job::Compress { sources: f.sources.clone(), target, format: f.format };
+                        self.compress = None;
+                        self.run_job(job, Direction::Do)
+                    }
+                    Err(why) => {
+                        f.error = Some(why);
+                        Task::none()
+                    }
+                }
+            }
+            Action::CompressCancel => {
+                self.compress = None;
+                Task::none()
+            }
             Action::CancelOp(id) => {
                 if let Some(r) = self.running.iter().find(|r| r.id == id) {
                     r.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -592,6 +686,17 @@ impl Files {
             }
         }
     }
+}
+
+/// What undoing a record would move to the Trash, if any of it is where
+/// there's no Trash: those need asking about first.
+fn undo_has_trash(record: &Record) -> Vec<PathBuf> {
+    let made: Vec<PathBuf> = match record {
+        Record::Copied(v) | Record::Restored(v) | Record::Linked(v) | Record::Made(v, _) => v.clone(),
+        Record::Created(p) => vec![p.clone()],
+        _ => return Vec::new(),
+    };
+    if made.iter().any(|p| p.symlink_metadata().is_ok() && !trash::has_trash(p)) { made } else { Vec::new() }
 }
 
 /// The folder an item's Properties call its "volume": the mount point.

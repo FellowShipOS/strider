@@ -4,7 +4,8 @@
 //! busy drive). The GIO work itself happens in `gvfs`.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use iced::Task;
 
@@ -42,6 +43,10 @@ pub enum Net {
     ConnectField(Field, String),
     ConnectSubmit,
     ConnectCancel,
+    ConnectBookmark(bool),
+    /// Properties of a drive or share.
+    Properties(crate::placeprops::Of),
+    ClosePlaceProps,
 }
 
 pub struct PasswordPrompt {
@@ -114,6 +119,7 @@ pub enum Field {
     User,
     Domain,
     Location,
+    BookmarkName,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -127,6 +133,9 @@ pub struct ConnectForm {
     pub domain: String,
     pub location: String,
     pub error: Option<String>,
+    /// "Add bookmark": once connected, the share joins the bookmarks.
+    pub bookmark: bool,
+    pub bookmark_name: String,
 }
 
 fn escape(part: &str) -> String {
@@ -235,10 +244,14 @@ impl Files {
         match uri.strip_prefix(places::VOLUME) {
             Some(key) => self.gio.send(Command::MountDevice { req, key: format!("volume:{key}") }),
             None => {
-                if uri == places::NETWORK && hist != Hist::Stay {
-                    // Show the NAS machines at once; GIO's list joins them.
+                if uri == places::NETWORK {
+                    // Show the NAS machines at once; GIO's list of other
+                    // computers joins them when it comes. On a network with
+                    // nothing answering Windows browsing it may never come
+                    // (seen in the VM, 2026-11-19), so nothing waits for it.
                     let all = self.network_entries();
-                    self.arrive(PathBuf::from(places::NETWORK), all, hist, None);
+                    self.network_asked = Some(Instant::now());
+                    self.arrive(PathBuf::from(places::NETWORK), all, hist, Some(LOOKING.into()));
                     self.pending = Some((req, PathBuf::from(places::NETWORK), Hist::Stay));
                 }
                 self.gio.send(Command::Open { req, uri });
@@ -397,6 +410,7 @@ impl Files {
                         Field::User => &mut f.user,
                         Field::Domain => &mut f.domain,
                         Field::Location => &mut f.location,
+                        Field::BookmarkName => &mut f.bookmark_name,
                     };
                     *slot = v;
                     f.error = None;
@@ -407,9 +421,20 @@ impl Files {
                 let Some(f) = &mut self.connect else { return Task::none() };
                 match f.uri() {
                     Ok(uri) => {
+                        let mark = f.bookmark.then(|| crate::bookmarks::Bookmark {
+                            uri: uri.clone(),
+                            label: Some(f.bookmark_name.trim().to_string()).filter(|n| !n.is_empty()),
+                        });
                         self.connect = None;
                         self.notice(format!("Connecting to {uri}\u{2026}"));
-                        self.go(PathBuf::from(uri))
+                        let task = self.go(PathBuf::from(uri));
+                        // Bookmarked once the share has opened, so a typo
+                        // doesn't leave a bookmark that goes nowhere.
+                        self.bookmark_on_connect = match (mark, &self.pending) {
+                            (Some(m), Some((req, _, _))) => Some((*req, m)),
+                            _ => None,
+                        };
+                        task
                     }
                     Err(why) => {
                         f.error = Some(why);
@@ -419,6 +444,17 @@ impl Files {
             }
             Net::ConnectCancel => {
                 self.connect = None;
+                Task::none()
+            }
+            Net::Properties(of) => self.place_properties(of),
+            Net::ClosePlaceProps => {
+                self.place_props = None;
+                Task::none()
+            }
+            Net::ConnectBookmark(on) => {
+                if let Some(f) = &mut self.connect {
+                    f.bookmark = on;
+                }
                 Task::none()
             }
         }
@@ -452,6 +488,7 @@ impl Files {
                 let Some((asked, hist)) = self.take_pending(req) else { return Task::none() };
                 tracing::info!(%uri, items = items.len(), "listed");
                 if asked == PathBuf::from(places::NETWORK) {
+                    self.network_asked = None;
                     self.found.others = items;
                     let all = self.network_entries();
                     self.arrive(asked, all, hist, None);
@@ -462,9 +499,13 @@ impl Files {
                 Task::none()
             }
             gvfs::Event::Failed { req, uri, why } => {
+                if self.bookmark_on_connect.as_ref().is_some_and(|(r, _)| *r == req) {
+                    self.bookmark_on_connect = None;
+                }
                 let Some((asked, hist)) = self.take_pending(req) else { return Task::none() };
                 tracing::info!(%uri, %why, "couldn't open");
                 if asked == PathBuf::from(places::NETWORK) {
+                    self.network_asked = None;
                     // The NAS machines can still be listed; say why the rest can't.
                     self.found.others.clear();
                     let all = self.network_entries();
@@ -476,6 +517,7 @@ impl Files {
                 Task::none()
             }
             gvfs::Event::AskPassword(ask) => {
+                tracing::info!(server = %ask.server, user = %ask.user, "password asked");
                 self.password = Some(PasswordPrompt {
                     user: if ask.user.is_empty() { std::env::var("USER").unwrap_or_default() } else { ask.user.clone() },
                     domain: ask.domain.clone(),
@@ -503,13 +545,37 @@ impl Files {
                 self.notice(words);
                 Task::none()
             }
+            gvfs::Event::FsInfo(info) => {
+                self.fs_info(info);
+                Task::none()
+            }
         }
     }
 
     fn take_pending(&mut self, req: u64) -> Option<(PathBuf, Hist)> {
+        self.connected(req);
         match &self.pending {
             Some((r, _, _)) if *r == req => self.pending.take().map(|(_, d, h)| (d, h)),
             _ => None,
+        }
+    }
+
+    /// Network's own listing hasn't answered in a while: say so rather than
+    /// "looking" for ever (checked once a second).
+    pub fn network_waited(&mut self) {
+        let long = self.network_asked.is_some_and(|t| t.elapsed().as_secs() >= 12);
+        if long && self.dir == Path::new(places::NETWORK) && self.remote_note.as_deref() == Some(LOOKING) {
+            tracing::info!("network listing hasn't answered");
+            self.remote_note = Some(NO_ANSWER.into());
+        }
+    }
+
+    /// A share asked for by Connect to Server with "Add bookmark" opened.
+    fn connected(&mut self, req: u64) {
+        if self.bookmark_on_connect.as_ref().is_some_and(|(r, _)| *r == req) {
+            if let Some((_, mark)) = self.bookmark_on_connect.take() {
+                self.add_bookmark(mark);
+            }
         }
     }
 
@@ -524,6 +590,8 @@ impl Files {
 }
 
 pub const PASSWORD_ID: &str = "password";
+const LOOKING: &str = "Looking for other computers on the network\u{2026}";
+const NO_ANSWER: &str = "No other computers have answered. FellowshipNAS machines are listed as soon as they\u{2019}re found; Connect to Server reaches any other by name.";
 pub const CONNECT_SERVER_ID: &str = "connect-server";
 
 #[cfg(test)]

@@ -71,6 +71,13 @@ fn trash_for(path: &Path) -> Result<(PathBuf, PathBuf), String> {
     Ok((trash, relative))
 }
 
+/// Whether an item can go to a Trash: a share through GVfs has none (its
+/// FUSE folder can't hold one, and GVfs's SMB backend keeps none either), so
+/// there Strider asks before deleting for good, as Nautilus does.
+pub fn has_trash(path: &Path) -> bool {
+    crate::places::gvfs_root(path).is_none() && trash_for(path).is_ok()
+}
+
 fn no_trash(path: &Path) -> String {
     format!("The disk holding \u{201c}{}\u{201d} has no Trash Strider can use.", path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default())
 }

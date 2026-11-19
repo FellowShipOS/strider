@@ -72,6 +72,16 @@ pub fn confirm(s: &Files) -> Option<Element<'_, Message>> {
             "Items deleted permanently don\u{2019}t go to the Trash, and this can\u{2019}t be undone.".to_string(),
             "Delete",
         ),
+        Confirm::NoTrash(paths) => (
+            format!("{} can\u{2019}t go to the Trash. Delete permanently?", names(paths)),
+            "This share has no Trash, so items deleted here are gone for good. This can\u{2019}t be undone.".to_string(),
+            "Delete",
+        ),
+        Confirm::UndoNoTrash(paths, what) => (
+            format!("Undo \u{201c}{what}\u{201d} by deleting {} permanently?", names(paths)),
+            "What it made is on a share with no Trash, so undoing deletes it for good; what it was made from stays as it is. This can\u{2019}t be redone.".to_string(),
+            "Delete",
+        ),
         Confirm::EmptyTrash(items) => (
             "Empty all items from the Trash?".to_string(),
             format!("{} will be deleted permanently. This can\u{2019}t be undone.", if items.len() == 1 { "1 item".into() } else { format!("All {} items", items.len()) }),
@@ -391,8 +401,73 @@ pub fn connect(s: &Files) -> Option<Element<'_, Message>> {
     if let Some(why) = &f.error {
         body = body.push(text(why.clone()).size(13).style(style::muted));
     }
+    // Old Nautilus's "Add bookmark": the share is in the side pane and the
+    // Bookmarks menu from then on, and connects again from there.
+    body = body.push(checkbox(f.bookmark).label("Add bookmark").on_toggle(|v| Message::Net(Net::ConnectBookmark(v))).size(16).text_size(13));
+    if f.bookmark {
+        body = body.push(field("Bookmark name", &f.bookmark_name, Field::BookmarkName));
+    }
     body = body.push(row![space().width(Length::Fill), secondary("Cancel", Message::Net(Net::ConnectCancel)), primary("Connect", Message::Net(Net::ConnectSubmit))].spacing(10));
     Some(modal(body.into(), 520.0))
+}
+
+/// Edit Bookmarks (Ctrl+B): the list on the left, the chosen one's name and
+/// location on the right, Remove and moving up or down. Every change is
+/// saved at once and can be undone.
+pub fn bookmarks(s: &Files) -> Option<Element<'_, Message>> {
+    use crate::bookmarks::{EDIT_NAME_ID, Mark};
+    let ed = s.marks.as_ref()?;
+    let mut list = column![].spacing(1);
+    for (i, b) in ed.list.iter().enumerate() {
+        let chosen = ed.chosen == Some(i);
+        let icon = if b.is_remote() { "folder-remote" } else { "folder" };
+        let line = container(row![s.icons.view(&[icon.to_string()], 18.0), text(b.name()).size(13)].spacing(8).align_y(Alignment::Center))
+            .padding([5, 10])
+            .width(Length::Fill)
+            .style(style::item(chosen));
+        list = list.push(mouse_area(line).on_press(Message::Mark(Mark::Pick(i))));
+    }
+    if ed.list.is_empty() {
+        list = list.push(container(text("No bookmarks yet. Press Ctrl+D in a folder to add one.").size(13).style(style::muted)).padding(10));
+    }
+    let any = ed.chosen.is_some();
+    let small = |label: &'static str, msg: Message, on: bool| {
+        let b = button(text(label).size(13)).padding([5, 12]).style(style::crumb(false));
+        if on { b.on_press(msg) } else { b }
+    };
+    let first = ed.chosen == Some(0);
+    let last = ed.chosen.is_some_and(|i| i + 1 >= ed.list.len());
+    let field = |label: &'static str, value: &str, id: Option<&'static str>, on: fn(String) -> Message| {
+        let mut input = text_input("", value).on_input(on).on_submit(Message::Mark(Mark::Commit)).style(style::location_input).padding([5, 8]).size(14);
+        if let Some(id) = id {
+            input = input.id(id);
+        }
+        column![text(label).size(13), input].spacing(4)
+    };
+    let detail = if any {
+        column![
+            field("Name", &ed.name, Some(EDIT_NAME_ID), |v| Message::Mark(Mark::Name(v))),
+            field("Location", &ed.location, None, |v| Message::Mark(Mark::Location(v))),
+            text("Press Enter to keep a change.").size(12).style(style::muted),
+        ]
+        .spacing(12)
+    } else {
+        column![text("Choose a bookmark to change it.").size(13).style(style::muted)]
+    };
+    let body = column![
+        text("Edit Bookmarks").size(18),
+        row![
+            container(scrollable(list)).width(260).height(300).style(style::view_area),
+            column![detail, space().height(Length::Fill), row![small("Up", Message::Mark(Mark::Move(true)), any && !first), small("Down", Message::Mark(Mark::Move(false)), any && !last), small("Remove", Message::Mark(Mark::Remove), any)].spacing(8)]
+                .spacing(12)
+                .width(Length::Fill)
+                .height(300),
+        ]
+        .spacing(16),
+        row![text("Bookmarks are shared with the file dialogs. Ctrl+Z undoes a change.").size(12).style(style::muted), space().width(Length::Fill), primary("Close", Message::Mark(Mark::Close))].spacing(10).align_y(Alignment::Center),
+    ]
+    .spacing(14);
+    Some(modal(body.into(), 640.0))
 }
 
 /// "Open with Other Application": every app, a filter, and "remember".
@@ -481,4 +556,91 @@ pub fn drop_menu(s: &Files) -> Option<Element<'_, Message>> {
     let y = ask.at.y.min(s.height - 150.0).max(0.0);
     let closer = mouse_area(space().width(Length::Fill).height(Length::Fill)).on_press(Message::Dnd(Dnd::Choose(None)));
     Some(stack![closer, column![space().height(y), row![space().width(x), menu_list(items)]]].into())
+}
+
+/// Properties of a drive or share: what and where it is, and how full.
+pub fn place_properties(s: &Files) -> Option<Element<'_, Message>> {
+    let p = s.place_props.as_ref()?;
+    let mut facts = column![fact("Type", p.kind.clone()), fact(if p.network { "Address" } else { "Location" }, p.location.clone())].spacing(12);
+    if let Some(dev) = &p.device {
+        facts = facts.push(fact("Device", dev.clone()));
+    }
+    if let Some(drive) = &p.drive {
+        facts = facts.push(fact("Drive", drive.clone()));
+    }
+    let room: Element<'_, Message> = match (&p.fs, &p.target) {
+        (Some(fs), _) if fs.error.is_none() && fs.size > 0 => {
+            if !fs.kind.is_empty() {
+                facts = facts.push(fact("File system", if fs.readonly { format!("{} (read-only)", fs.kind) } else { fs.kind.clone() }));
+            }
+            let share = fs.used as f32 / fs.size as f32;
+            column![
+                progress_bar(0.0..=1.0, share).girth(14),
+                row![
+                    text(format!("Used: {}", folder::size_text(fs.used))).size(13).width(Length::Fill),
+                    text(format!("Free: {}", folder::size_text(fs.free))).size(13).width(Length::Fill),
+                    text(format!("Total: {}", folder::size_text(fs.size))).size(13),
+                ],
+            ]
+            .spacing(8)
+            .into()
+        }
+        (Some(fs), _) => text(match &fs.error {
+            Some(why) => format!("How full it is can\u{2019}t be read: {why}"),
+            None => "It doesn\u{2019}t say how big it is.".to_string(),
+        })
+        .size(13)
+        .style(style::muted)
+        .into(),
+        (None, Some(_)) => text("Reading how full it is\u{2026}").size(13).style(style::muted).into(),
+        (None, None) if p.network => text("Open one of its shares to see how much space it has.").size(13).style(style::muted).into(),
+        (None, None) => text("Open it to see how much space it has.").size(13).style(style::muted).into(),
+    };
+    let mut buttons = row![space().width(Length::Fill)].spacing(10);
+    if let (Some(key), true) = (&p.key, p.can_eject) {
+        let verb = if p.network { "Disconnect" } else { "Eject" };
+        buttons = buttons.push(secondary(verb, Message::Pick(Box::new(Message::Net(Net::Eject(key.clone()))))));
+    }
+    buttons = buttons.push(secondary("Open", Message::Pick(Box::new(Message::Go(p.open.clone())))));
+    buttons = buttons.push(primary("Close", Message::Net(Net::ClosePlaceProps)));
+    let body = column![
+        row![s.icons.view(&p.icon, 64.0), column![text(p.name.clone()).size(18), text(if p.mounted { "Connected" } else { "Not connected" }).size(13).style(style::muted)].spacing(4)]
+            .spacing(14)
+            .align_y(Alignment::Center),
+        facts,
+        text("Space").size(13).style(style::heading),
+        room,
+        buttons,
+    ]
+    .spacing(14);
+    Some(modal(body.into(), 520.0))
+}
+
+/// Compress…: the archive's name and kind.
+pub fn compress(s: &Files) -> Option<Element<'_, Message>> {
+    use crate::archive::{COMPRESS_ID, Format};
+    let f = s.compress.as_ref()?;
+    let what = match f.sources.as_slice() {
+        [one] => format!("\u{201c}{}\u{201d}", one.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()),
+        many => format!("{} items", many.len()),
+    };
+    let mut body = column![
+        text("Compress").size(18),
+        text(format!("Make an archive of {what} in this folder.")).size(13).style(style::muted),
+        row![
+            text("Name").size(13).width(80),
+            text_input("Archive", &f.name).id(COMPRESS_ID).on_input(|v| Message::Act(Action::CompressName(v))).on_submit(Message::Act(Action::CompressCreate)).style(style::location_input).padding([5, 8]).size(14),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+        row![text("Kind").size(13).width(80), pick_list(Format::ALL, Some(f.format), |v| Message::Act(Action::CompressFormat(v))).text_size(13).padding([4, 8])]
+            .spacing(10)
+            .align_y(Alignment::Center),
+    ]
+    .spacing(12);
+    if let Some(why) = &f.error {
+        body = body.push(text(why.clone()).size(13).style(style::muted));
+    }
+    body = body.push(row![space().width(Length::Fill), secondary("Cancel", Message::Act(Action::CompressCancel)), primary("Create", Message::Act(Action::CompressCreate))].spacing(10));
+    Some(modal(body.into(), 480.0))
 }

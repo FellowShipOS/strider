@@ -2,14 +2,17 @@
 //! `org.fellowship.Files`): a file manager with the feel and the behaviour of old
 //! (GNOME 2) Nautilus, written fresh in Rust (Chris, 2026-11-18). Its
 //! behaviour is specified in docs/files-design.md: browsing (milestone 1),
-//! moving things with undo (2), and drives, the network, Open With and
-//! permissions (3).
+//! moving things with undo (2), drives, the network, Open With and
+//! permissions (3), and bookmarks, tabs, search, drive Properties and
+//! archives (4).
 //!
 //! `fellowship-files [FOLDER | file:///… | smb://… | network:///]` opens a
 //! window on a place.
 
 mod actions;
 mod apps;
+mod archive;
+mod bookmarks;
 mod dialogs;
 mod dnd;
 mod folder;
@@ -22,9 +25,12 @@ mod nas;
 mod net;
 mod ops;
 mod perms;
+mod placeprops;
 mod places;
 mod prefs;
+mod search;
 mod style;
+mod tabs;
 mod thumbs;
 mod trash;
 mod view;
@@ -87,7 +93,11 @@ pub enum Message {
     Scrolled(f32, f32),
     Counted(folder::Counted),
     Thumb(thumbs::Done),
+    /// Stop loading: a place GIO hasn't answered for, or a search.
+    Stop,
     NewWindow,
+    /// A folder in a window of its own.
+    OpenInWindow(PathBuf),
     Close,
     About,
     Act(actions::Action),
@@ -96,6 +106,9 @@ pub enum Message {
     EscapeCaptured,
     Dnd(dnd::Dnd),
     Net(net::Net),
+    Mark(bookmarks::Mark),
+    Tab(tabs::TabMsg),
+    Find(search::Find),
 }
 
 pub struct Files {
@@ -169,6 +182,20 @@ pub struct Files {
     pub connect: Option<net::ConnectForm>,
     pub open_with: Option<apps::Chooser>,
     pub apps: apps::Cache,
+    // Milestone 4: bookmarks, tabs, search.
+    pub marks: Option<bookmarks::Editor>,
+    marks_stamp: Option<SystemTime>,
+    /// Connect to Server's "Add bookmark", kept until the share opens.
+    pub bookmark_on_connect: Option<(u64, bookmarks::Bookmark)>,
+    /// Every tab, as last seen; the one at `tab` is in front, and its
+    /// entry is brought up to date when another comes forward.
+    pub tabs: Vec<tabs::Tab>,
+    pub tab: usize,
+    pub search: Option<search::Search>,
+    pub place_props: Option<placeprops::PlaceProps>,
+    pub compress: Option<archive::CompressForm>,
+    /// When Network asked GIO for other computers, until it answers.
+    pub network_asked: Option<Instant>,
 }
 
 pub enum Thumb {
@@ -267,6 +294,15 @@ impl Files {
             connect: None,
             open_with: None,
             apps: apps::Cache::default(),
+            marks: None,
+            marks_stamp: bookmarks::stamp(),
+            bookmark_on_connect: None,
+            tabs: vec![tabs::Tab::at(PathBuf::new())],
+            tab: 0,
+            search: None,
+            place_props: None,
+            compress: None,
+            network_asked: None,
         };
         let start = start_dir();
         let first = if places::is_uri(&start) {
@@ -343,6 +379,7 @@ impl Files {
     /// Show a place, changing Back and Forward as `hist` says. Places that
     /// aren't on disk arrive later, through GIO.
     pub fn visit(&mut self, dir: PathBuf, hist: net::Hist) -> Task<Message> {
+        self.drop_search();
         if places::is_uri(&dir) {
             return self.visit_remote(dir, hist);
         }
@@ -405,6 +442,10 @@ impl Files {
 
     fn reload(&mut self) -> Task<Message> {
         self.apps.clear();
+        if self.searching() {
+            self.places = places::all();
+            return self.rerun_search();
+        }
         if self.is_remote() {
             return self.visit(self.dir.clone(), net::Hist::Stay);
         }
@@ -432,7 +473,9 @@ impl Files {
     }
 
     pub fn notice(&mut self, words: impl Into<String>) {
-        self.notice = Some((words.into(), Instant::now()));
+        let words = words.into();
+        tracing::info!(%words, "notice");
+        self.notice = Some((words, Instant::now()));
     }
 
     fn set_folder_prefs(&mut self, f: impl FnOnce(&mut FolderPrefs)) {
@@ -543,6 +586,15 @@ impl Files {
             if self.open_with.is_some() {
                 return self.update(Message::Act(Action::OpenWithCancel));
             }
+            if self.marks.is_some() {
+                return self.update(Message::Mark(bookmarks::Mark::Close));
+            }
+            if self.place_props.is_some() {
+                return self.update(Message::Net(net::Net::ClosePlaceProps));
+            }
+            if self.compress.is_some() {
+                return self.update(Message::Act(Action::CompressCancel));
+            }
         }
         if key == Key::Named(Named::Enter) {
             if self.password.is_some() {
@@ -551,11 +603,14 @@ impl Files {
             if self.connect.is_some() {
                 return self.update(Message::Net(net::Net::ConnectSubmit));
             }
+            if self.compress.is_some() {
+                return self.update(Message::Act(Action::CompressCreate));
+            }
             if self.open_with.as_ref().is_some_and(|c| c.chosen.is_some()) {
                 return self.update(Message::Act(Action::OpenWithChosen));
             }
         }
-        let dialog = self.confirm.is_some() || self.conflict.is_some() || self.properties.is_some() || self.password.is_some() || self.question.is_some() || self.connect.is_some() || self.open_with.is_some();
+        let dialog = self.confirm.is_some() || self.conflict.is_some() || self.properties.is_some() || self.password.is_some() || self.question.is_some() || self.connect.is_some() || self.open_with.is_some() || self.marks.is_some() || self.place_props.is_some() || self.compress.is_some();
         if dialog && key != Key::Named(Named::Escape) {
             if key == Key::Named(Named::Enter) && self.confirm.is_some() {
                 return self.update(Message::Act(Action::Confirm(true)));
@@ -582,6 +637,8 @@ impl Files {
             Key::Named(Named::Escape) if self.properties.is_some() => Some(Message::Act(Action::CloseProperties)),
             Key::Named(Named::Escape) if self.renaming.is_some() => Some(Message::Act(Action::RenameCancel)),
             Key::Named(Named::Escape) if self.location.is_some() => Some(Message::LocationCancel),
+            Key::Named(Named::Escape) if self.search.is_some() => Some(Message::Find(search::Find::Close)),
+            Key::Named(Named::Escape) if self.loading() => Some(Message::Stop),
             Key::Named(Named::Escape) => Some(Message::ClearSelection),
             Key::Named(Named::ArrowLeft) if alt => Some(Message::Back),
             Key::Named(Named::ArrowRight) if alt => Some(Message::Forward),
@@ -603,9 +660,17 @@ impl Files {
             Key::Character("a") if ctrl => Some(Message::SelectAll),
             Key::Character("i" | "I") if ctrl && shift => Some(Message::InvertSelection),
             Key::Character("n") if ctrl && !shift => Some(Message::NewWindow),
+            Key::Character("w") if ctrl && self.tab_count() > 1 => Some(Message::Tab(tabs::TabMsg::Close(self.tab))),
             Key::Character("w" | "q") if ctrl => Some(Message::Close),
-            Key::Character("d") if ctrl => Some(Message::Waiting(menus::NO_BOOKMARKS)),
-            Key::Character("f") if ctrl => Some(Message::Waiting("Search comes with milestone 4.")),
+            Key::Character("t") if ctrl => Some(Message::Tab(tabs::TabMsg::New(None))),
+            Key::Named(Named::PageDown) if ctrl => Some(Message::Tab(tabs::TabMsg::Next)),
+            Key::Named(Named::PageUp) if ctrl => Some(Message::Tab(tabs::TabMsg::Previous)),
+            Key::Character(d) if alt && d.len() == 1 && ("1"..="9").contains(&d) => {
+                Some(Message::Tab(tabs::TabMsg::Switch(d.parse::<usize>().unwrap_or(1) - 1)))
+            }
+            Key::Character("d") if ctrl => Some(Message::Mark(bookmarks::Mark::Add)),
+            Key::Character("b") if ctrl => Some(Message::Mark(bookmarks::Mark::Edit)),
+            Key::Character("f") if ctrl => Some(Message::Find(search::Find::Open)),
             Key::Named(Named::F2) => Some(Message::Act(Action::StartRename)),
             // The keyboard's way to the right-click menu.
             Key::Named(Named::F10) if shift => Some(Message::Act(Action::Context(self.selected.iter().position(|s| *s)))),
@@ -723,6 +788,7 @@ impl Files {
     fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Go(dir) => self.go(dir),
+            Message::Back | Message::Up if self.searching() => self.end_search(),
             Message::Back => match self.back.pop() {
                 Some(dir) => self.visit(dir, net::Hist::Back),
                 None => Task::none(),
@@ -882,6 +948,7 @@ impl Files {
             Message::Pick(inner) => {
                 self.menu = None;
                 self.context = None;
+                self.place_props = None;
                 self.update(*inner)
             }
             Message::Waiting(why) => {
@@ -899,7 +966,9 @@ impl Files {
                 if self.notice.as_ref().is_some_and(|(_, at)| at.elapsed().as_secs() >= 5) {
                     self.notice = None;
                 }
-                if !self.is_remote() && folder::stamp(&self.dir) != self.stamp {
+                self.follow_bookmarks();
+                self.network_waited();
+                if !self.is_remote() && !self.searching() && folder::stamp(&self.dir) != self.stamp {
                     return self.reload();
                 }
                 // A picture edited in place doesn't change its folder's stamp,
@@ -963,9 +1032,10 @@ impl Files {
                 self.height = size.height;
                 Task::none()
             }
-            Message::NewWindow => {
+            Message::NewWindow => self.update(Message::OpenInWindow(self.dir.clone())),
+            Message::OpenInWindow(dir) => {
                 if let Ok(exe) = std::env::current_exe() {
-                    if let Ok(mut child) = std::process::Command::new(exe).arg(&self.dir).spawn() {
+                    if let Ok(mut child) = std::process::Command::new(exe).arg(&dir).spawn() {
                         std::thread::spawn(move || child.wait());
                     }
                 }
@@ -980,12 +1050,25 @@ impl Files {
             }
             Message::Dnd(event) => self.dnd(event),
             Message::Net(action) => self.net(action),
+            Message::Mark(m) => self.mark(m),
+            Message::Stop => {
+                if let Some((_, dir, _)) = self.pending.take() {
+                    self.notice(format!("Stopped opening \u{201c}{}\u{201d}.", view::folder_name(&dir)));
+                }
+                self.stop_search();
+                Task::none()
+            }
+            Message::Tab(m) => self.tab_msg(m),
+            Message::Find(f) => self.find(f),
             Message::EscapeCaptured => {
                 if self.renaming.is_some() {
                     self.renaming = None;
                 }
                 if self.location.is_some() {
                     self.location = None;
+                }
+                if self.search.is_some() {
+                    return self.end_search();
                 }
                 Task::none()
             }
@@ -997,7 +1080,15 @@ impl Files {
     }
 
     fn title(&self) -> String {
-        view::folder_name(&self.dir)
+        match &self.search {
+            Some(s) if s.shown => format!("Search for \u{201c}{}\u{201d}", s.asked),
+            _ => view::folder_name(&self.dir),
+        }
+    }
+
+    /// Something is still on its way: a place from GIO, or search results.
+    pub fn loading(&self) -> bool {
+        self.pending.as_ref().is_some_and(|(_, dir, _)| *dir != Path::new(places::NETWORK)) || self.search.as_ref().is_some_and(|q| q.running)
     }
 
     /// Where Up goes, if anywhere.

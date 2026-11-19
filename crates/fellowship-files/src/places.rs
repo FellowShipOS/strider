@@ -58,6 +58,65 @@ pub fn gvfs_label(folder: &str) -> String {
     }
 }
 
+/// For a folder inside a share GVfs mounted, the share's own URI:
+/// `/run/user/1000/gvfs/smb-share:server=nas.local,share=media,user=chris/Films`
+/// → `smb://chris@nas.local/media/Films/`. Bookmarks keep this, so they
+/// connect the share again instead of naming a folder that's gone once the
+/// share is disconnected.
+pub fn gvfs_uri(dir: &Path) -> Option<String> {
+    gvfs_uri_in(&gvfs_dir()?, dir)
+}
+
+fn gvfs_uri_in(base: &Path, dir: &Path) -> Option<String> {
+    let first = dir.strip_prefix(base).ok()?.components().next()?;
+    let root = base.join(first);
+    let folder = root.file_name()?.to_string_lossy().into_owned();
+    let (kind, keys) = folder.split_once(':')?;
+    let get = |k: &str| keys.split(',').find_map(|kv| kv.strip_prefix(k).and_then(|v| v.strip_prefix('='))).map(decode);
+    let who = |user: Option<String>, domain: Option<String>| match (domain, user) {
+        (Some(d), Some(u)) => format!("{};{}@", esc(&d), esc(&u)),
+        (None, Some(u)) => format!("{}@", esc(&u)),
+        _ => String::new(),
+    };
+    let port = get("port").map(|p| format!(":{p}")).unwrap_or_default();
+    let mut uri = match kind {
+        "smb-share" => format!("smb://{}{}{port}/{}/", who(get("user"), get("domain")), get("server")?, esc(&get("share")?)),
+        "smb-server" => format!("smb://{}/", get("server")?),
+        "sftp" | "ftp" | "afp-volume" => format!("{kind}://{}{}{port}/", who(get("user"), None), get("host")?),
+        "dav" => {
+            let scheme = if get("ssl").as_deref() == Some("true") { "davs" } else { "dav" };
+            let prefix = get("prefix").unwrap_or_default();
+            let prefix = prefix.trim_matches('/');
+            let mut u = format!("{scheme}://{}{}{port}/", who(get("user"), None), get("host")?);
+            if !prefix.is_empty() {
+                u.push_str(prefix);
+                u.push('/');
+            }
+            u
+        }
+        _ => return None,
+    };
+    if let Ok(rest) = dir.strip_prefix(&root) {
+        for part in rest.components() {
+            uri.push_str(&esc(&part.as_os_str().to_string_lossy()));
+            uri.push('/');
+        }
+    }
+    Some(uri)
+}
+
+fn esc(part: &str) -> String {
+    let mut out = String::new();
+    for b in part.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~!$&'()*+,=:".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// A URI place's name: "Network", "Computer", "nas.local", "media".
 pub fn uri_label(uri: &str) -> String {
     match uri {
@@ -101,7 +160,7 @@ pub fn home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/".into())
 }
 
-fn config_home() -> PathBuf {
+pub fn config_home() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| home().join(".config"))
 }
 
@@ -145,22 +204,6 @@ fn dir_icon(key: &str) -> &'static str {
     }
 }
 
-/// `file:///home/chris/Code Projects` (with %20s) and an optional label.
-fn bookmarks() -> Vec<(String, PathBuf)> {
-    let Ok(text) = std::fs::read_to_string(config_home().join("gtk-3.0/bookmarks")) else { return Vec::new() };
-    text.lines()
-        .filter_map(|line| {
-            let (uri, label) = match line.split_once(' ') {
-                Some((u, l)) => (u, Some(l.to_string())),
-                None => (line, None),
-            };
-            let path = PathBuf::from(decode(uri.strip_prefix("file://")?));
-            let label = label.unwrap_or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-            Some((label, path))
-        })
-        .collect()
-}
-
 pub fn decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -196,11 +239,13 @@ pub fn all() -> (Vec<Place>, Vec<Place>) {
     places.push(Place { label: "File System".into(), path: Some("/".into()), icon: "folder-root", waiting: None });
     places.push(Place { label: "Network".into(), path: Some(NETWORK.into()), icon: "network-workgroup", waiting: None });
     places.push(Place { label: "Trash".into(), path: Some(trash_files()), icon: "user-trash", waiting: None });
-    let marks = bookmarks()
+    let marks = crate::bookmarks::load()
         .into_iter()
-        .map(|(label, path)| {
-            let waiting = (!path.is_dir()).then_some("This bookmark's folder isn't there.");
-            Place { label, path: Some(path), icon: "folder", waiting }
+        .map(|b| {
+            let path = b.place();
+            let remote = b.is_remote();
+            let waiting = (!remote && !path.is_dir()).then_some("This bookmark\u{2019}s folder isn\u{2019}t there.");
+            Place { label: b.name(), path: Some(path), icon: if remote { "folder-remote" } else { "folder" }, waiting }
         })
         .collect();
     (places, marks)
@@ -228,5 +273,17 @@ mod tests {
         assert_eq!(parent(Path::new(NETWORK)), None);
         assert_eq!(gvfs_label("smb-share:server=nas.local,share=media"), "media on nas.local");
         assert_eq!(gvfs_label("sftp:host=box,user=chris"), "box");
+    }
+
+    #[test]
+    fn share_uris_from_fuse_folders() {
+        use super::*;
+        let g = |p: &str| gvfs_uri_in(Path::new("/run/user/1000/gvfs"), Path::new(p));
+        assert_eq!(g("/run/user/1000/gvfs/smb-share:server=nas.local,share=media"), Some("smb://nas.local/media/".into()));
+        assert_eq!(g("/run/user/1000/gvfs/smb-share:domain=HOME,server=nas.local,share=my%20media,user=chris/Films/2024"),
+            Some("smb://HOME;chris@nas.local/my%20media/Films/2024/".into()));
+        assert_eq!(g("/run/user/1000/gvfs/sftp:host=box,port=2222,user=chris/home"), Some("sftp://chris@box:2222/home/".into()));
+        assert_eq!(g("/run/user/1000/gvfs/dav:host=cloud,ssl=true,prefix=%2Fremote.php"), Some("davs://cloud/remote.php/".into()));
+        assert_eq!(g("/home/chris"), None);
     }
 }

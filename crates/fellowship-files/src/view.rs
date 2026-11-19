@@ -146,13 +146,13 @@ fn toolbar(s: &Files) -> Element<'_, Message> {
         tool("back", "Back", (!s.back.is_empty()).then_some(Message::Back), !s.back.is_empty()),
         tool("forward", "Forward", (!s.forward.is_empty()).then_some(Message::Forward), !s.forward.is_empty()),
         tool("up", "Up", has_parent.then_some(Message::Up), has_parent),
-        tool("stop", "Stop", None, false),
+        tool("stop", "Stop", s.loading().then_some(Message::Stop), s.loading()),
         tool("reload", "Reload", Some(Message::Reload), true),
         sep(),
         tool("home", "Home", Some(Message::Home), true),
         tool("computer", "Computer", Some(Message::Go(places::COMPUTER.into())), true),
         sep(),
-        tool("search", "Search", Some(Message::Waiting("Search comes with milestone 4.")), false),
+        tool("search", "Search", (!s.is_remote()).then_some(Message::Find(crate::search::Find::Open)), s.search.is_some()),
     ]
     .spacing(2)
     .align_y(Alignment::Center);
@@ -189,7 +189,31 @@ fn crumbs(dir: &Path) -> Vec<PathBuf> {
     chain
 }
 
+/// Where the location bar was: the search field, how the search is going,
+/// and a button to stop searching.
+fn search_bar<'a>(s: &'a Files, q: &'a crate::search::Search) -> Element<'a, Message> {
+    use crate::search::{Find, SEARCH_ID};
+    let field = text_input("Search for a name", &q.query)
+        .id(SEARCH_ID)
+        .on_input(|v| Message::Find(Find::Edit(v)))
+        .on_submit(Message::Find(Find::Run))
+        .style(style::location_input)
+        .size(14)
+        .padding([5, 8])
+        .width(Length::Fill);
+    let mut bar = row![text("Search:").size(14), field].spacing(8).align_y(Alignment::Center);
+    bar = bar.push(text(format!("in {}", folder_name(&q.root))).size(13).style(style::muted));
+    if let Some(status) = s.search_status() {
+        bar = bar.push(text(status).size(13).style(style::muted));
+    }
+    bar = bar.push(button(text("Done").size(13)).padding([4, 12]).style(style::crumb(false)).on_press(Message::Find(Find::Close)));
+    container(bar).padding([6, 10]).width(Length::Fill).style(style::chrome).into()
+}
+
 fn location_bar(s: &Files) -> Element<'_, Message> {
+    if let Some(q) = &s.search {
+        return search_bar(s, q);
+    }
     let toggle = button(icons::line("location", 18.0, icons::GOLD))
         .padding(6)
         .style(style::bar_button(s.location.is_some()))
@@ -282,9 +306,14 @@ fn side_pane<'a>(s: &'a Files) -> Element<'a, Message> {
             .padding([5, 10])
             .style(style::place(selected))
             .on_press(Message::Net(Net::OpenDevice(d.key.clone())));
+        let props = Message::Net(Net::Properties(crate::placeprops::Of::Device(d.key.clone())));
         let open: Element<'a, Message> = match &d.root {
-            Some(root) => mouse_area(open).on_enter(Message::Dnd(Dnd::OverPlace(root.clone()))).on_exit(Message::Dnd(Dnd::LeftPlace(root.clone()))).into(),
-            None => open.into(),
+            Some(root) => mouse_area(open)
+                .on_enter(Message::Dnd(Dnd::OverPlace(root.clone())))
+                .on_exit(Message::Dnd(Dnd::LeftPlace(root.clone())))
+                .on_right_press(props)
+                .into(),
+            None => mouse_area(open).on_right_press(props).into(),
         };
         let mut line = row![open].align_y(Alignment::Center);
         if d.can_eject || d.can_unmount {
@@ -299,6 +328,13 @@ fn side_pane<'a>(s: &'a Files) -> Element<'a, Message> {
         }
         line.into()
     };
+    // Bookmarks under the places, before the drives, as old Nautilus had them.
+    if !s.places.1.is_empty() {
+        list = list.push(container(container(space()).height(1).width(Length::Fill).style(style::rule)).padding([6, 4]));
+        for p in &s.places.1 {
+            list = list.push(item(p));
+        }
+    }
     let section = |title: &'static str| container(text(title).size(13).style(style::heading)).padding(iced::Padding { top: 10.0, ..Default::default() });
     list = list.push(section("Devices"));
     let mut drives = 0;
@@ -320,12 +356,6 @@ fn side_pane<'a>(s: &'a Files) -> Element<'a, Message> {
             .style(style::place(false))
             .on_press(Message::Net(Net::ConnectOpen)),
     );
-    if !s.places.1.is_empty() {
-        list = list.push(container(container(space()).height(1).width(Length::Fill).style(style::rule)).padding([6, 4]));
-        for p in &s.places.1 {
-            list = list.push(item(p));
-        }
-    }
     container(scrollable(list.padding([10, 8]))).width(220).height(Length::Fill).style(style::chrome).into()
 }
 
@@ -418,13 +448,19 @@ fn list_header(s: &Files) -> Element<'_, Message> {
         let mark = if s.folder.sort == key { if s.folder.reverse { "  \u{25b4}" } else { "  \u{25be}" } } else { "" };
         button(text(format!("{}{mark}", key.label())).size(13)).width(width).padding([5, 8]).style(style::bar_button(false)).on_press(Message::SortBy(key))
     };
+    // Searching adds a Location column; it shares the free width with Name.
+    let name_w = if s.searching() { Length::FillPortion(3) } else { Length::Fill };
+    let mut headings = row![
+        heading(SortKey::Name, name_w),
+        heading(SortKey::Size, Length::Fixed(110.0)),
+        heading(SortKey::Type, Length::Fixed(210.0)),
+    ];
+    if s.searching() {
+        headings = headings.push(container(text("Location").size(13)).width(Length::FillPortion(2)).padding([5, 8]));
+    }
     container(
-        row![
-            heading(SortKey::Name, Length::Fill),
-            heading(SortKey::Size, Length::Fixed(110.0)),
-            heading(SortKey::Type, Length::Fixed(210.0)),
-            heading(SortKey::Modified, Length::Fixed(220.0)),
-        ]
+        headings
+        .push(heading(SortKey::Modified, Length::Fixed(220.0)))
         .padding([0, 8]),
     )
     .width(Length::Fill)
@@ -441,18 +477,22 @@ fn list_view(s: &Files) -> Element<'_, Message> {
         let e = &s.visible[i];
         let selected = s.selected.get(i).copied().unwrap_or(false);
         let size_text = if e.is_dir { item_count(e.items) } else { folder::size_text(e.size) };
-        let line = row![
+        let mut line = row![
             row![
                 entry_icon(s, e, size),
                 rename_field(s, e).unwrap_or_else(|| text(e.name.clone()).size(14).into())
             ]
             .spacing(8)
             .align_y(Alignment::Center)
-            .width(Length::Fill),
+            .width(if s.searching() { Length::FillPortion(3) } else { Length::Fill }),
             text(size_text).size(13).width(110),
-            text(if e.note.is_empty() { s.mime.describe(&e.mime) } else { e.note.clone() }).size(13).width(210),
-            text(folder::date_text(e.modified)).size(13).width(220),
-        ]
+            text(if e.note.is_empty() || s.searching() { s.mime.describe(&e.mime) } else { e.note.clone() }).size(13).width(210),
+        ];
+        if s.searching() {
+            line = line.push(text(e.note.clone()).size(13).width(Length::FillPortion(2)));
+        }
+        let line = line
+        .push(text(folder::date_text(e.modified)).size(13).width(220))
         .spacing(0)
         .align_y(Alignment::Center);
         let target = s.drop_target().as_deref() == Some(e.path.as_path());
@@ -475,7 +515,9 @@ fn content(s: &Files) -> Element<'_, Message> {
         return container(text(why.clone()).size(16).style(style::muted)).center(Length::Fill).style(style::view_area).into();
     }
     let body: Element<'_, Message> = if s.visible.is_empty() {
-        let words = if s.all.is_empty() {
+        let words = if s.searching() {
+            if s.search.as_ref().is_some_and(|q| q.running) { "Searching\u{2026}" } else { "Nothing found. Try fewer or shorter words." }
+        } else if s.all.is_empty() {
             "This folder is empty."
         } else {
             "Only hidden items are here. View \u{25b8} Show Hidden Files (Ctrl+H) shows them."
@@ -524,6 +566,7 @@ fn status_text(s: &Files) -> String {
     }
     let picked: Vec<&Entry> = s.visible.iter().zip(&s.selected).filter(|(_, x)| **x).map(|(e, _)| e).collect();
     match picked.as_slice() {
+        [] if s.searching() => s.search_status().unwrap_or_default(),
         [] => {
             let n = s.visible.len();
             let items = if n == 1 { "1 item".to_string() } else { format!("{n} items") };
@@ -532,6 +575,7 @@ fn status_text(s: &Files) -> String {
                 None => items,
             }
         }
+        [one] if s.searching() => format!("\u{201c}{}\u{201d} selected (in {})", one.name, one.note),
         [one] if !one.note.is_empty() => format!("\u{201c}{}\u{201d} selected ({})", one.name, one.note),
         [one] if one.is_dir && matches!(one.items, folder::Count::Pending | folder::Count::Place) => format!("\u{201c}{}\u{201d} selected", one.name),
         [one] if one.is_dir => format!("\u{201c}{}\u{201d} selected (containing {})", one.name, item_count(one.items)),
@@ -570,13 +614,36 @@ pub fn view(s: &Files) -> Element<'_, Message> {
     page
 }
 
+/// The tabs, once there are two: each a button with the place's name and a
+/// close mark; a middle click closes one too.
+fn tab_bar(s: &Files) -> Element<'_, Message> {
+    use crate::tabs::TabMsg;
+    let mut bar = row![].spacing(2);
+    for i in 0..s.tab_count() {
+        let front = i == s.tab;
+        let label = row![
+            text(s.tab_label(i)).size(13).width(Length::Fill),
+            button(text("\u{00d7}").size(13)).padding([0, 6]).style(style::crumb(false)).on_press(Message::Tab(TabMsg::Close(i))),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+        let tab = button(label).padding([4, 10]).width(Length::Fill).style(style::crumb(front)).on_press(Message::Tab(TabMsg::Switch(i)));
+        bar = bar.push(mouse_area(tab).on_middle_press(Message::Tab(TabMsg::Close(i))));
+    }
+    container(bar).padding([4, 6]).width(Length::Fill).style(style::chrome).into()
+}
+
 fn page(s: &Files) -> Element<'_, Message> {
     let mut body = row![];
     if s.prefs.side_pane {
         body = body.push(side_pane(s));
         body = body.push(container(space()).width(1).height(Length::Fill).style(style::rule));
     }
-    body = body.push(content(s));
+    if s.tab_count() > 1 {
+        body = body.push(column![tab_bar(s), container(space()).height(1).width(Length::Fill).style(style::rule), content(s)]);
+    } else {
+        body = body.push(content(s));
+    }
     let mut page = column![
         menu_bar(s),
         toolbar(s),
@@ -603,6 +670,9 @@ fn page(s: &Files) -> Element<'_, Message> {
         dialogs::confirm(s),
         dialogs::conflict(s),
         dialogs::connect(s),
+        dialogs::bookmarks(s),
+        dialogs::place_properties(s),
+        dialogs::compress(s),
         dialogs::open_with(s),
         dialogs::question(s),
         dialogs::password(s),

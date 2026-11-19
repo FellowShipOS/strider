@@ -36,6 +36,26 @@ pub struct Device {
     pub can_unmount: bool,
     /// A share on another machine rather than a drive in this one.
     pub network: bool,
+    /// The mount's own URI (`smb://nas.local/media/`, `file:///media/…`), once mounted.
+    pub uri: Option<String>,
+    /// `/dev/sdb1`, for a drive.
+    pub unix_device: Option<String>,
+    /// The drive it's on: "SanDisk Ultra".
+    pub drive: Option<String>,
+}
+
+/// How full a drive or share is, from GIO's file system info.
+#[derive(Debug, Clone, Default)]
+pub struct FsInfo {
+    /// What was asked: a path or a URI.
+    pub target: String,
+    pub size: u64,
+    pub used: u64,
+    pub free: u64,
+    /// "ext4", "vfat", "cifs"…
+    pub kind: String,
+    pub readonly: bool,
+    pub error: Option<String>,
 }
 
 /// Something in a place GIO lists but that isn't a folder on disk.
@@ -77,6 +97,7 @@ pub enum Event {
     /// An operation stopped asking (cancelled from elsewhere, or over).
     AskDone { id: u64 },
     Notice(String),
+    FsInfo(FsInfo),
 }
 
 #[derive(Debug, Clone)]
@@ -100,6 +121,8 @@ pub enum Command {
     Launch { app: String, uris: Vec<String> },
     /// Open a file that isn't on disk in its usual app.
     OpenUri(String),
+    /// How big and how full a drive or share is (a path or a URI).
+    FsInfo(String),
 }
 
 pub const FUSE_NOTE: &str = "This share isn\u{2019}t an ordinary folder because GVfs\u{2019}s FUSE bridge (gvfs-fuse) isn\u{2019}t installed: you can look, but not copy, move or rename here.";
@@ -119,10 +142,17 @@ impl std::fmt::Debug for Gio {
 impl Gio {
     pub fn start() -> (Gio, UnboundedReceiver<Event>) {
         let (tx, rx) = unbounded();
-        let ctx = glib::MainContext::new();
+        // GLib's global default context, not one of our own: GVfs finishes
+        // some of its work there (connecting to a share's backend once it's
+        // mounted), and nothing else in Strider runs it, so a private
+        // context left those answers waiting for ever (found in the VM,
+        // 2026-11-19). This thread owns it from here on.
+        let ctx = glib::MainContext::default();
         let own = ctx.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new().name("gio".into()).spawn(move || {
             let _ = own.with_thread_default(|| {
+                let _ = ready_tx.send(());
                 let monitor = gio::VolumeMonitor::get();
                 STATE.with(|s| {
                     *s.borrow_mut() = Some(State { tx, monitor: monitor.clone(), asking: HashMap::new(), next_op: 0, refresh_queued: false })
@@ -132,8 +162,13 @@ impl Gio {
                 glib::MainLoop::new(Some(&own), false).run();
             });
         });
-        if let Err(e) = spawned {
-            tracing::warn!("couldn't start the GIO thread: {e}");
+        match spawned {
+            // Until the thread owns the context, a command sent from the
+            // window would run on the window's thread instead.
+            Ok(_) => {
+                let _ = ready_rx.recv_timeout(std::time::Duration::from_secs(5));
+            }
+            Err(e) => tracing::warn!("couldn't start the GIO thread: {e}"),
         }
         (Gio { ctx }, rx)
     }
@@ -227,6 +262,9 @@ fn from_volume(v: &gio::Volume, drive: Option<&gio::Drive>) -> Device {
     let mount = v.get_mount();
     let root = mount.as_ref().and_then(|m| m.root().path());
     Device {
+        uri: mount.as_ref().map(|m| m.root().uri().to_string()),
+        unix_device: v.identifier("unix-device").map(|s| s.to_string()),
+        drive: drive.map(|d| d.name().to_string()),
         key: volume_key(v),
         name: v.name().to_string(),
         icon: icon_names(Some(v.icon()), "drive-removable-media"),
@@ -243,6 +281,9 @@ fn from_mount(m: &gio::Mount) -> Device {
     let root = m.root();
     let network = root.uri_scheme().is_some_and(|s| s != "file");
     Device {
+        uri: Some(root.uri().to_string()),
+        unix_device: None,
+        drive: m.drive().map(|d| d.name().to_string()),
         key: mount_key(m),
         name: m.name().to_string(),
         icon: icon_names(Some(m.icon()), if network { "folder-remote" } else { "drive-harddisk" }),
@@ -294,6 +335,12 @@ fn new_op(uri: &str) -> gio::MountOperation {
     let info = Rc::new(OpInfo { id, server: server_of(uri), tried_saved: Cell::new(false), remember: RefCell::new(None) });
     let asked = info.clone();
     op.connect_ask_password(move |op, message, user, domain, flags| {
+        // GIO's own handler runs after this one and queues an "unhandled"
+        // reply on the default context, which this thread runs: left alone,
+        // it answered for the person before they could, and the mount
+        // failed ("Invalid argument", seen in the VM, 2026-11-19). GTK's
+        // dialogs override it the same way.
+        op.stop_signal_emission_by_name("ask-password");
         let info = asked.clone();
         if !info.tried_saved.replace(true) {
             if let Some(saved) = passwords::load(&info.server) {
@@ -326,6 +373,7 @@ fn new_op(uri: &str) -> gio::MountOperation {
         let info = info.clone();
         op.connect_local(signal, false, move |values| {
             let op = values.first()?.get::<gio::MountOperation>().ok()?;
+            op.stop_signal_emission_by_name(signal);
             let message = values.get(1).and_then(|v| v.get::<String>().ok()).unwrap_or_default();
             let choices = values.last().and_then(|v| v.get::<Vec<String>>().ok()).unwrap_or_default();
             with_state(|s| s.asking.insert(info.id, (op.clone(), info.clone())));
@@ -346,6 +394,15 @@ fn new_op(uri: &str) -> gio::MountOperation {
 
 fn info_of(op: &gio::MountOperation) -> Option<Rc<OpInfo>> {
     unsafe { op.data::<Rc<OpInfo>>("strider-info").map(|p| p.as_ref().clone()) }
+}
+
+/// A mount that failed or was cancelled: any question it put up goes away,
+/// since answering it would go nowhere (seen in the VM, 2026-11-19).
+fn gave_up(op: &gio::MountOperation) {
+    if let Some(info) = info_of(op) {
+        with_state(|s| s.asking.remove(&info.id));
+        emit(Event::AskDone { id: info.id });
+    }
 }
 
 /// After a mount works: keep the password if asked to, and stop asking.
@@ -425,6 +482,29 @@ fn handle(command: Command) {
                 emit(Event::Notice(format!("Couldn\u{2019}t open it: {}", e.message())));
             }
         }
+        Command::FsInfo(target) => {
+            glib::MainContext::ref_thread_default().spawn_local(async move {
+                let file = if target.starts_with('/') { gio::File::for_path(&target) } else { gio::File::for_uri(&target) };
+                let info = match file.query_filesystem_info_future("filesystem::*", glib::Priority::DEFAULT).await {
+                    Ok(i) => {
+                        let size = i.attribute_uint64("filesystem::size");
+                        let free = i.attribute_uint64("filesystem::free");
+                        let used = if i.has_attribute("filesystem::used") { i.attribute_uint64("filesystem::used") } else { size.saturating_sub(free) };
+                        FsInfo {
+                            target,
+                            size,
+                            used,
+                            free,
+                            kind: i.attribute_string("filesystem::type").map(|s| s.to_string()).unwrap_or_default(),
+                            readonly: i.boolean("filesystem::readonly"),
+                            error: None,
+                        }
+                    }
+                    Err(e) => FsInfo { error: Some(e.message().to_string()), target, ..Default::default() },
+                };
+                emit(Event::FsInfo(info));
+            });
+        }
     }
 }
 
@@ -448,8 +528,12 @@ fn explain(uri: &str, e: &glib::Error) -> String {
     format!("Couldn\u{2019}t open \u{201c}{uri}\u{201d}: {}", e.message())
 }
 
+/// A share GIO listed that has no FUSE folder: it can be looked at, not
+/// changed. Servers and the network have none either, and need no note.
 fn note_for(file: &gio::File) -> Option<String> {
-    (file.path().is_none() && file.find_enclosing_mount(gio::Cancellable::NONE).is_ok()).then(|| FUSE_NOTE.to_string())
+    let uri = file.uri();
+    let share_or_deeper = uri.split_once("://").is_some_and(|(_, rest)| rest.trim_end_matches('/').contains('/'));
+    (file.path().is_none() && share_or_deeper).then(|| FUSE_NOTE.to_string())
 }
 
 async fn open(req: u64, uri: String) -> Event {
@@ -459,10 +543,17 @@ async fn open(req: u64, uri: String) -> Event {
     // A few rounds: a shortcut leads to a server, a mount makes a share a folder.
     for _ in 0..5 {
         let file = gio::File::for_uri(&uri);
-        if let Some(path) = file.path().filter(|p| p.is_dir()) {
-            return Event::Local { req, path };
-        }
+        tracing::info!(%uri, "asking GIO");
+        // Never stat the FUSE path here: for a backend that doesn't answer
+        // (Debian's network:/// on a quiet network did that in the VM,
+        // 2026-11-19) the stat blocks, and with it this thread and every
+        // later request. GIO's own asynchronous answer says what it is.
         match file.query_info_future("standard::type,standard::target-uri", gio::FileQueryInfoFlags::NONE, glib::Priority::DEFAULT).await {
+            Ok(info) if info.file_type() == gio::FileType::Directory && file.path().is_some() => {
+                let path = file.path().unwrap_or_default();
+                tracing::info!(%uri, path = %path.display(), "GIO: a folder on disk");
+                return Event::Local { req, path };
+            }
             Ok(info) => match info.file_type() {
                 gio::FileType::Mountable => {
                     let op = new_op(&uri);
@@ -472,7 +563,10 @@ async fn open(req: u64, uri: String) -> Event {
                             uri = target.uri().to_string();
                             continue;
                         }
-                        Err(e) => return failed(explain(&uri, &e)),
+                        Err(e) => {
+                            gave_up(&op);
+                            return failed(explain(&uri, &e));
+                        }
                     }
                 }
                 gio::FileType::Shortcut => match info.attribute_string("standard::target-uri") {
@@ -485,14 +579,18 @@ async fn open(req: u64, uri: String) -> Event {
                 _ => {}
             },
             Err(e) if e.matches(gio::IOErrorEnum::NotMounted) => {
+                tracing::info!(%uri, "GIO: mounting");
                 let op = new_op(&uri);
                 match file.mount_enclosing_volume_future(gio::MountMountFlags::NONE, Some(&op)).await {
                     Ok(()) => {
                         mounted(&op);
                         continue;
                     }
-                    Err(e) if e.matches(gio::IOErrorEnum::AlreadyMounted) => {}
-                    Err(e) => return failed(explain(&uri, &e)),
+                    Err(e) if e.matches(gio::IOErrorEnum::AlreadyMounted) => gave_up(&op),
+                    Err(e) => {
+                        gave_up(&op);
+                        return failed(explain(&uri, &e));
+                    }
                 }
             }
             Err(e) => return failed(explain(&uri, &e)),
@@ -526,8 +624,8 @@ async fn list(file: &gio::File) -> Result<Vec<RemoteItem>, glib::Error> {
                 uri,
                 icon: icon_names(info.icon(), fallback),
                 is_dir: matches!(kind, gio::FileType::Directory | gio::FileType::Mountable | gio::FileType::Shortcut),
-                hidden: info.is_hidden(),
-                size: info.size().max(0) as u64,
+                hidden: info.has_attribute("standard::is-hidden") && info.is_hidden(),
+                size: if info.has_attribute("standard::size") { info.size().max(0) as u64 } else { 0 },
             });
         }
     }

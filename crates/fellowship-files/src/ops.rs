@@ -30,6 +30,12 @@ pub enum Record {
     Linked(Vec<PathBuf>),
     /// Permissions and groups changed: each item's before and after.
     Permissions(Vec<crate::perms::Change>),
+    /// Things an operation made (an extracted folder, an archive), which
+    /// undo moves to the Trash; and what made them ("Extract").
+    Made(Vec<PathBuf>, &'static str),
+    /// The bookmarks list before and after a change, and what it was
+    /// ("Add Bookmark").
+    Bookmarks { before: Vec<crate::bookmarks::Bookmark>, after: Vec<crate::bookmarks::Bookmark>, what: &'static str },
 }
 
 impl Record {
@@ -44,6 +50,8 @@ impl Record {
             Record::Restored(_) => "Restore",
             Record::Linked(_) => "Make Link",
             Record::Permissions(_) => "Change Permissions",
+            Record::Bookmarks { what, .. } => what,
+            Record::Made(_, what) => what,
         }
     }
 }
@@ -59,6 +67,9 @@ pub enum Job {
     Reverse(Record),
     /// A folder's permissions passed on to everything inside it.
     Enclosed { root: PathBuf, folders: [Option<crate::perms::Access>; 3], files: [Option<crate::perms::Access>; 3], gid: u32 },
+    /// Extract Here: each archive beside itself.
+    Extract(Vec<PathBuf>),
+    Compress { sources: Vec<PathBuf>, target: PathBuf, format: crate::archive::Format },
 }
 
 impl Job {
@@ -71,6 +82,8 @@ impl Job {
             Job::Delete(v) => format!("Deleting {}", count(v.len())),
             Job::Reverse(r) => format!("Undoing {}", r.label()),
             Job::Enclosed { .. } => "Changing permissions".into(),
+            Job::Extract(v) => format!("Extracting {}", count(v.len())),
+            Job::Compress { target, .. } => format!("Compressing into \u{201c}{}\u{201d}", name_of(target)),
         }
     }
 }
@@ -322,6 +335,40 @@ impl Worker {
                 None
             }
             Job::Reverse(record) => self.reverse(record),
+            Job::Extract(archives) => {
+                self.total = archives.len() as u64;
+                let mut made = Vec::new();
+                for a in archives {
+                    if self.cancelled() {
+                        break;
+                    }
+                    self.report(&name_of(&a), true);
+                    let dest = a.parent().unwrap_or(Path::new("/")).to_path_buf();
+                    match crate::archive::extract(&a, &dest, &self.cancel) {
+                        Ok(p) => made.push(p),
+                        Err(e) if !e.is_empty() => self.errors.push(e),
+                        Err(_) => {}
+                    }
+                    self.done += 1;
+                }
+                (!made.is_empty()).then_some(Record::Made(made, "Extract"))
+            }
+            Job::Compress { sources, target, format } => {
+                self.total = 1;
+                self.report(&name_of(&target), true);
+                match crate::archive::compress(&sources, &target, format, &self.cancel) {
+                    Ok(p) => {
+                        self.done = 1;
+                        Some(Record::Made(vec![p], "Compress"))
+                    }
+                    Err(e) => {
+                        if !e.is_empty() {
+                            self.errors.push(e);
+                        }
+                        None
+                    }
+                }
+            }
             Job::Enclosed { root, folders, files, gid } => {
                 self.report(&name_of(&root), false);
                 let (changes, errors) = crate::perms::apply_enclosed(&root, folders, files, gid);
@@ -359,11 +406,26 @@ impl Worker {
                 }
                 (!back.is_empty()).then_some(Record::Restored(back))
             }
-            Record::Restored(paths) | Record::Linked(paths) => self.run(Job::Trash(paths)),
+            Record::Restored(paths) | Record::Linked(paths) | Record::Made(paths, _) => self.run(Job::Trash(paths)),
             Record::Permissions(changes) => {
                 let (back, errors) = crate::perms::reverse(changes);
                 self.errors.extend(errors);
                 (!back.is_empty()).then_some(Record::Permissions(back))
+            }
+            Record::Bookmarks { before, after, what } => {
+                // Another program (a file dialog) may have changed the list
+                // since; putting the old one back would lose that.
+                if crate::bookmarks::load() != after {
+                    self.errors.push("Your bookmarks were changed somewhere else since, so this can\u{2019}t be undone.".into());
+                    return None;
+                }
+                match crate::bookmarks::save(&before) {
+                    Ok(()) => Some(Record::Bookmarks { before: after, after: before, what }),
+                    Err(e) => {
+                        self.errors.push(e);
+                        None
+                    }
+                }
             }
         }
     }
@@ -493,7 +555,13 @@ impl Worker {
             self.done += n as u64;
             self.report(&name, false);
         }
-        to.set_permissions(meta.permissions())?;
+        // A share through GVfs's FUSE bridge can't hold Unix permissions
+        // (chmod there is "not supported", seen in the VM, 2026-11-19): the
+        // copy is whole without them, as Nautilus treats it.
+        match to.set_permissions(meta.permissions()) {
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {}
+            other => other?,
+        }
         if let Ok(mtime) = meta.modified() {
             let _ = to.set_modified(mtime);
         }

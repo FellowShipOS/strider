@@ -35,6 +35,10 @@ impl Item {
         self.rule_before = true;
         self
     }
+    fn rule_if(mut self, on: bool) -> Self {
+        self.rule_before |= on;
+        self
+    }
     fn enabled(mut self, on: bool) -> Self {
         self.enabled = on;
         self
@@ -59,6 +63,13 @@ fn undo_label(verb: &str, record: Option<&crate::ops::Record>) -> String {
 fn open_items(s: &Files) -> Vec<Item> {
     let picked: Vec<&crate::folder::Entry> = s.visible.iter().zip(&s.selected).filter(|(_, x)| **x).map(|(e, _)| e).collect();
     let Some(first) = picked.first() else { return vec![item("Open", "Enter", Message::OpenSelection)] };
+    if first.is_dir && picked.len() == 1 {
+        return vec![
+            item("Open", "Enter", Message::OpenSelection),
+            item("Open in New Tab", "", Message::Tab(crate::tabs::TabMsg::New(Some(first.path.clone())))),
+            item("Open in New Window", "", Message::OpenInWindow(first.path.clone())),
+        ];
+    }
     if first.is_dir || picked.iter().any(|e| e.mime != first.mime) {
         return vec![item("Open", "Enter", Message::OpenSelection)];
     }
@@ -80,7 +91,9 @@ fn open_items(s: &Files) -> Vec<Item> {
 pub fn context(s: &Files, on_item: bool) -> Vec<Item> {
     let trash = s.in_trash();
     if s.is_remote() {
+        let place = s.dir == std::path::Path::new(places::COMPUTER) || s.dir == std::path::Path::new(places::NETWORK);
         return match on_item {
+            true if place => vec![item("Open", "Enter", Message::OpenSelection), act("Properties", "Alt+Enter", Action::Properties).rule()],
             true => vec![item("Open", "Enter", Message::OpenSelection)],
             false => vec![
                 item("Reload", "F5", Message::Reload),
@@ -91,6 +104,11 @@ pub fn context(s: &Files, on_item: bool) -> Vec<Item> {
     match (on_item, trash) {
         (true, false) => {
             let mut v = open_items(s);
+            let archives = s.visible.iter().zip(&s.selected).filter(|(_, x)| **x).all(|(e, _)| !e.is_dir && crate::archive::is_archive(&e.name));
+            if archives {
+                v.push(act("Extract Here", "", Action::ExtractHere).rule());
+            }
+            v.push(act("Compress\u{2026}", "", Action::CompressOpen).rule_if(!archives));
             v.extend([
             act("Cut", "Ctrl+X", Action::Cut).rule(),
             act("Copy", "Ctrl+C", Action::Copy),
@@ -131,7 +149,6 @@ pub fn title_width(label: &str) -> f32 {
     label.len() as f32 * 8.0 + 24.0
 }
 
-pub const NO_BOOKMARKS: &str = "Bookmarks aren\u{2019}t available yet.";
 const M4: &str = "This comes with milestone 4.";
 
 pub fn items(id: MenuId, s: &Files) -> Vec<Item> {
@@ -141,9 +158,11 @@ pub fn items(id: MenuId, s: &Files) -> Vec<Item> {
         MenuId::File => {
             let mut v = vec![
                 item("New Window", "Ctrl+N", Message::NewWindow),
+                item("New Tab", "Ctrl+T", Message::Tab(crate::tabs::TabMsg::New(None))),
                 act("Create Folder", "Shift+Ctrl+N", Action::NewFolder).enabled(!s.in_trash()),
                 item("Open", "Enter", Message::OpenSelection).enabled(any).rule(),
                 act("Open with Other Application\u{2026}", "", Action::OpenWithOther).enabled(any && !s.is_remote()),
+                act("Compress\u{2026}", "", Action::CompressOpen).enabled(any && !s.is_remote() && !s.in_trash()),
                 item("Open Location…", "Ctrl+L", Message::LocationOpen(s.dir.display().to_string())),
                 item("Connect to Server\u{2026}", "", Message::Net(Net::ConnectOpen)),
                 act("Properties", "Alt+Enter", Action::Properties).rule(),
@@ -152,7 +171,12 @@ pub fn items(id: MenuId, s: &Files) -> Vec<Item> {
                 v.push(act("Restore", "", Action::Restore).enabled(any).rule());
                 v.push(act("Empty Trash", "", Action::EmptyTrash));
             }
-            v.push(item("Close", "Ctrl+W", Message::Close).rule());
+            if s.tab_count() > 1 {
+                v.push(item("Close Tab", "Ctrl+W", Message::Tab(crate::tabs::TabMsg::Close(s.tab))).rule());
+                v.push(item("Close Window", "Ctrl+Q", Message::Close));
+            } else {
+                v.push(item("Close", "Ctrl+W", Message::Close).rule());
+            }
             v
         }
         MenuId::Edit => vec![
@@ -169,7 +193,7 @@ pub fn items(id: MenuId, s: &Files) -> Vec<Item> {
             waiting("Preferences", "", M4).rule(),
         ],
         MenuId::View => vec![
-            waiting("Stop", "", "Folders open at once for now, so there is nothing to stop."),
+            item("Stop", "Esc", Message::Stop).enabled(s.loading()),
             item("Reload", "F5", Message::Reload),
             item("Side Pane", "F9", Message::ToggleSidePane).check(s.prefs.side_pane).rule(),
             item("Status Bar", "", Message::ToggleStatusBar).check(s.prefs.status_bar),
@@ -194,13 +218,13 @@ pub fn items(id: MenuId, s: &Files) -> Vec<Item> {
             item("Computer", "", Message::Go(places::COMPUTER.into())),
             item("Network", "", Message::Go(places::NETWORK.into())),
             item("Location…", "Ctrl+L", Message::LocationOpen(s.dir.display().to_string())),
-            waiting("Search for Files…", "Ctrl+F", M4),
+            item("Search for Files\u{2026}", "Ctrl+F", Message::Find(crate::search::Find::Open)).enabled(!s.is_remote()),
             item("Trash", "", Message::Go(crate::places::trash_files())).rule(),
         ],
         MenuId::Bookmarks => {
             let mut v = vec![
-                waiting("Add Bookmark", "Ctrl+D", NO_BOOKMARKS),
-                waiting("Edit Bookmarks…", "Ctrl+B", NO_BOOKMARKS),
+                item("Add Bookmark", "Ctrl+D", Message::Mark(crate::bookmarks::Mark::Add)).enabled(!s.in_trash()),
+                item("Edit Bookmarks\u{2026}", "Ctrl+B", Message::Mark(crate::bookmarks::Mark::Edit)),
             ];
             let mut first = true;
             for p in &s.places.1 {
