@@ -1,4 +1,5 @@
-//! Fellowship Files: a file manager with the feel and the behaviour of old
+//! Strider (crate and binary `fellowship-files`, app id
+//! `org.fellowship.Files`): a file manager with the feel and the behaviour of old
 //! (GNOME 2) Nautilus, written fresh in Rust (Chris, 2026-11-18). Its
 //! behaviour is specified in docs/files-design.md; this is milestone 1,
 //! browsing: the browser window with its menus, toolbar, path bar and typed
@@ -758,7 +759,7 @@ impl Files {
             }
             Message::Close => iced::exit(),
             Message::About => {
-                self.notice(format!("Fellowship Files {} — old Nautilus's way of working, rebuilt for FellowshipOS.", env!("CARGO_PKG_VERSION")));
+                self.notice(format!("Strider {}, the FellowshipOS file manager: old Nautilus's way of working, rebuilt.", env!("CARGO_PKG_VERSION")));
                 Task::none()
             }
         }

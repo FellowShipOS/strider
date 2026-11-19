@@ -1,6 +1,6 @@
 [package]
 name = "fellowship-files"
-description = "Fellowship Files: a file manager with the behaviour of old (GNOME 2) Nautilus"
+description = "Strider, the FellowshipOS file manager with the behaviour of old (GNOME 2) Nautilus"
 version.workspace = true
 edition.workspace = true
 

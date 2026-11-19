@@ -1,12 +1,12 @@
 [Desktop Entry]
 Type=Application
-Name=Files
+Name=Strider
 GenericName=File Manager
-Comment=Browse your folders and files
+Comment=File Manager
 Exec=fellowship-files %U
-Icon=system-file-manager
+Icon=org.fellowship.Files
 Categories=System;FileManager;Utility;Core;
 MimeType=inode/directory;
-Keywords=folder;files;explorer;manager;browse;home;
+Keywords=files;file manager;folder;explorer;browse;home;
 StartupWMClass=org.fellowship.Files
 OnlyShowIn=Fellowship;

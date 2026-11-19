@@ -131,6 +131,6 @@ pub fn items(id: MenuId, s: &Files) -> Vec<Item> {
             }
             v
         }
-        MenuId::Help => vec![item("About Files", "", Message::About)],
+        MenuId::Help => vec![item("About Strider", "", Message::About)],
     }
 }

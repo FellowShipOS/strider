@@ -1,6 +1,7 @@
-# Fellowship Files — design
+# Strider (Fellowship Files) — design
 
-A file manager of FellowshipOS's own, with the feel and above all the
+**Strider** (named by Chris, 2026-11-18; described as "File Manager") is a
+file manager of FellowshipOS's own, with the feel and above all the
 **behaviour of old (GNOME 2) Nautilus**. Decided by Chris on 2026-11-18.
 Nemo stays in the image until Files can replace it.
 
@@ -12,7 +13,8 @@ Nemo stays in the image until Files can replace it.
 | Code | **Written fresh in Rust.** Old Nautilus's behaviour, layout and shortcuts are the specification; none of its GPL-2+ code is translated, so the licence stays ours |
 | Toolkit | **iced**, like Settings: the shared themes, Chris's icon style and live theme switching come with it |
 | File plumbing | Plain Rust for local files. **GIO** (called from Rust) for the trash, drives and network shares, the same plumbing Nemo uses |
-| Where | `crates/fellowship-files` in fellowship-desktop, binary `fellowship-files`, app id `org.fellowship.Files` |
+| Where | `crates/fellowship-files` in fellowship-desktop, binary `fellowship-files`, app id `org.fellowship.Files` (both kept when it was named Strider, so shortcuts and folder opening keep working) |
+| Name and icon | **Strider**, generic name "File Manager"; Chris's icon `assets/icons/apps/org.fellowship.Files.svg` (and a 256 px PNG), installed to `hicolor` as `org.fellowship.Files`. `tests/strider.sh` checks the launcher, dock, Alt+Tab and folder opening |
 
 Caja (the maintained fork of GNOME 2 Nautilus) was offered and not chosen.
 
