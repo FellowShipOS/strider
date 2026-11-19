@@ -1,0 +1,173 @@
+# Fellowship Files — design
+
+A file manager of FellowshipOS's own, with the feel and above all the
+**behaviour of old (GNOME 2) Nautilus**. Decided by Chris on 2026-11-18.
+Nemo stays in the image until Files can replace it.
+
+## Decisions (Chris, 2026-11-18)
+
+| Question | Decision |
+| --- | --- |
+| Windows | **Browser by default** (back/forward, location bar, side pane). Old Nautilus's **spatial mode is an option** |
+| Code | **Written fresh in Rust.** Old Nautilus's behaviour, layout and shortcuts are the specification; none of its GPL-2+ code is translated, so the licence stays ours |
+| Toolkit | **iced**, like Settings: the shared themes, Chris's icon style and live theme switching come with it |
+| File plumbing | Plain Rust for local files. **GIO** (called from Rust) for the trash, drives and network shares, the same plumbing Nemo uses |
+| Where | `crates/fellowship-files` in fellowship-desktop, binary `fellowship-files`, app id `org.fellowship.Files` |
+
+Caja (the maintained fork of GNOME 2 Nautilus) was offered and not chosen.
+
+## The behaviour to match
+
+This is old Nautilus as people used it in the GNOME 2.2x years, written down
+as behaviour to implement, not as code to copy.
+
+### The browser window, top to bottom
+
+- **Menu bar**: File, Edit, View, Go, Bookmarks, Help. Every action is in a
+  menu, with its shortcut shown beside it.
+- **Toolbar**: Back, Forward, Up, Stop, Reload, then Home and Computer, then
+  Search. Back and Forward also offer a dropdown of the places visited.
+- **Location bar**: the **path bar** (one button per folder from the root
+  or home down, scrolling arrows when it overflows), which turns into a
+  **text field** with Ctrl+L, or as soon as you type `/` or `~`. On the
+  right: the **zoom** control (−, the percentage, +) and **View as**
+  (Icons, List, Compact).
+- **Side pane** (F9 shows or hides it), with a chooser at its top:
+  **Places** (Home, Desktop, File System, Network, Trash, then drives and
+  bookmarks), **Tree**, **Information** (the folder's icon, name, item count
+  and modified date), **History**, **Notes** (a note per folder), **Emblems**.
+- **The view**: icons, list or compact (below).
+- **Status bar**: `12 items, Free space: 40.2 GB`; with a selection,
+  `"notes.txt" selected (2.3 KB)` or `3 items selected (1.2 MB)`.
+
+### Views
+
+- **Icons**: large icons with names under them, laid out in rows; a name
+  wraps over up to three lines and is cut short with an ellipsis after.
+  More details appear under the name as you zoom in (size, then date, then
+  type), each chosen in Preferences. Arrange by name, size, type, date or
+  emblems, reversed or not, or "Keep aligned".
+- **List**: columns Name, Size, Type, Date Modified (more can be chosen);
+  click a heading to sort, click again to reverse.
+- **Compact**: small icons in columns, reading top to bottom.
+- **Zoom**: 33 % to 400 % in steps; each folder remembers its own view, sort
+  and zoom.
+- **Type-ahead**: typing a name selects the first match, in any view.
+
+### Opening and moving things
+
+- **Double-click** opens (single-click is a Preferences choice). Folders open
+  in the same window in browser mode.
+- **Drag and drop**: within one disk a drag **moves**, between disks it
+  **copies**. Ctrl forces a copy, Shift a move, Alt (or a middle-button
+  drag) asks: Move here, Copy here, Link here, Cancel.
+- **Copy, cut, paste** through Edit and the usual shortcuts; pasting into the
+  same folder makes "(copy)" names.
+- **A name already there**: a dialog shows both files (icon, size, date) and
+  offers Replace, Skip, Rename, and for folders Merge, with "Apply to all".
+- **Progress**: copies and moves report in a small File Operations window
+  that can be cancelled; short ones never show it.
+- **Delete** moves to the Trash. Shift+Delete deletes for good, after a
+  confirmation. The Trash can restore an item to where it came from.
+- **Running a program file**: an executable text file asks Run in Terminal,
+  Display, Run, or Cancel.
+
+### Properties (Alt+Enter)
+
+Tabs: **Basic** (name, type, size or item count, location, volume, modified,
+accessed, free space), **Emblems**, **Permissions** (owner, group, and access
+for owner, group and others; for folders also file access and "Apply
+permissions to enclosed files"), **Open With** (the app list for this type,
+with a default).
+
+### Shortcuts
+
+| Keys | Does |
+| --- | --- |
+| Ctrl+L | Type a location |
+| Alt+Left / Alt+Right | Back / Forward |
+| Alt+Up | Up to the parent |
+| Alt+Home | Home |
+| F5 or Ctrl+R | Reload |
+| Ctrl+H | Show hidden files |
+| Ctrl+1 / Ctrl+2 / Ctrl+3 | Icons / List / Compact |
+| Ctrl++ / Ctrl+− / Ctrl+0 | Zoom in / out / normal |
+| F2 | Rename |
+| Delete / Shift+Delete | Move to Trash / delete for good |
+| Ctrl+Shift+N | New folder |
+| Alt+Enter | Properties |
+| F9 | Side pane |
+| Ctrl+D / Ctrl+B | Bookmark this folder / edit bookmarks |
+| Ctrl+F | Search |
+| Ctrl+W / Ctrl+Q | Close window / close all |
+
+### Spatial mode (an option)
+
+When chosen in Preferences: every folder opens in **its own window**, which
+remembers its size, position, view, zoom and scroll. Opening a folder whose
+window is already open raises that window. The window has no toolbar: a
+button at the bottom left names the folder and lists its parents to open.
+Ctrl+Up opens the parent; Shift with a double-click (or a middle-click)
+opens a folder and closes the one you came from.
+
+## How it fits Fellowship
+
+- Colours, fonts and icons from the shared theme, switching live like
+  Settings. Toolbar and pane icons in Chris's line style; file-type icons from
+  the icon theme, as the launcher does.
+- The desktop stays iconless (decided 2026-11-14): Files doesn't draw it.
+- **Network** lists FellowshipOS NAS machines first; **Map a network drive**
+  (on the roadmap) lives here.
+- Engrampa's "Extract here" and "Compress…" become Files' own menu items.
+
+## Milestones (proposed)
+
+1. **Browse** — *built 2026-11-18* (`tests/files.sh`). The browser window: menus, toolbar, path bar and typed
+   location, back/forward/up/home, icon and list views, sort and zoom,
+   hidden files, the Places pane, the status bar, type-ahead, keyboard
+   navigation, opening files in their apps, and the view following changes
+   on disk.
+2. **Move things.** New folder, rename, copy/cut/paste, drag and drop,
+   Trash (and restore), deleting for good, the File Operations window, the
+   name-conflict dialog, Properties: Basic.
+3. **Drives and network.** USB drives and disks (mount, eject), network
+   places through GIO, FellowshipOS NAS shares, Open With and the
+   Permissions tab.
+4. **The rest of old Nautilus.** Spatial mode, compact view, Tree, History,
+   Notes and Emblems panes, search, thumbnails.
+5. **Replace Nemo** in the image once Files covers everyday use.
+
+## Where milestone 1 stands (2026-11-18)
+
+Built: menus (unbuilt items greyed, saying which milestone brings them),
+toolbar, path bar and typed location (Ctrl+L, or `/` and `~`), back, forward,
+up (selecting the folder you came from) and home, icon and list views with
+sorting and zoom remembered per folder, hidden files, the Places pane with
+your folders and GTK bookmarks, the status bar's classic wording,
+type-ahead, keyboard navigation, files opened with `gio open` (or
+`xdg-open`), and the view following changes on disk (checked once a second).
+File types and their descriptions come from shared-mime-info; icons from
+the icon themes; toolbar icons are stand-ins drawn in Chris's line style
+(`assets/icons/files/`), to be replaced as he draws them.
+
+Known limits:
+
+- In a **nested** session the compositor's window key is Alt, so Alt+arrows
+  move the window instead of reaching Files; Backspace goes up there. On
+  real hardware the window key is Super.
+- Large folders are drawn whole; folders with many thousands of items will
+  be slow until the view draws only what's on screen.
+- Folder item counts are read when the folder opens, not in the background
+  as old Nautilus did.
+
+## Open questions for Chris
+
+- **Bookmarks**: read and write the standard bookmarks file
+  (`~/.config/gtk-3.0/bookmarks`), so they match the GTK file dialogs and
+  Nemo? It's the person's own list, not another desktop's settings.
+- **Thumbnails**: use the shared freedesktop thumbnail cache
+  (`~/.cache/thumbnails`), as every file manager does?
+- **Tabs**: Nautilus 2.24 added tabs (Ctrl+T). In, or left out as not part of
+  the classic feel?
+- **Toolbar and pane icons**: Chris's line style. A short art list would follow
+  once milestone 1's toolbar is settled.

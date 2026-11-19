@@ -1,0 +1,620 @@
+//! Fellowship Files: a file manager with the feel and the behaviour of old
+//! (GNOME 2) Nautilus, written fresh in Rust (Chris, 2026-11-18). Its
+//! behaviour is specified in docs/files-design.md; this is milestone 1,
+//! browsing: the browser window with its menus, toolbar, path bar and typed
+//! location, icon and list views, the Places pane and the status bar.
+//!
+//! `fellowship-files [FOLDER | file:///…]` opens a window on a folder.
+
+mod folder;
+mod icons;
+mod menus;
+mod mime;
+mod places;
+mod prefs;
+mod style;
+mod view;
+
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime};
+
+use folder::{Entry, SortKey};
+use iced::keyboard::{self, Key, Modifiers, key::Named};
+use iced::{Size, Subscription, Task, Theme};
+use prefs::{FolderPrefs, Prefs, ViewKind, ZOOMS};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuId {
+    File,
+    Edit,
+    View,
+    Go,
+    Bookmarks,
+    Help,
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    Go(PathBuf),
+    Back,
+    Forward,
+    Up,
+    Home,
+    Reload,
+    Select(usize),
+    Open(usize),
+    OpenSelection,
+    ClearSelection,
+    SelectAll,
+    InvertSelection,
+    SetView(ViewKind),
+    ZoomIn,
+    ZoomOut,
+    ZoomNormal,
+    SortBy(SortKey),
+    ToggleReverse,
+    ToggleHidden,
+    ToggleSidePane,
+    ToggleStatusBar,
+    LocationOpen(String),
+    LocationEdit(String),
+    LocationSubmit,
+    LocationCancel,
+    Menu(Option<MenuId>),
+    MenuHover(MenuId),
+    Pick(Box<Message>),
+    Waiting(&'static str),
+    Key(keyboard::Event),
+    Tick,
+    Resized(Size),
+    NewWindow,
+    Close,
+    About,
+}
+
+pub struct Files {
+    pub dir: PathBuf,
+    pub back: Vec<PathBuf>,
+    pub forward: Vec<PathBuf>,
+    /// Everything in the folder, hidden files too.
+    pub all: Vec<Entry>,
+    /// What the view shows, sorted.
+    pub visible: Vec<Entry>,
+    pub selected: Vec<bool>,
+    anchor: Option<usize>,
+    pub error: Option<String>,
+    pub prefs: Prefs,
+    pub folder: FolderPrefs,
+    pub location: Option<String>,
+    pub menu: Option<MenuId>,
+    pub notice: Option<(String, Instant)>,
+    typeahead: (String, Instant),
+    modifiers: Modifiers,
+    pub width: f32,
+    stamp: Option<SystemTime>,
+    theme_id: String,
+    pub mime: mime::Database,
+    pub icons: icons::FileIcons,
+    pub places: (Vec<places::Place>, Vec<places::Place>),
+}
+
+pub const LOCATION_ID: &str = "location";
+pub const VIEW_ID: &str = "view";
+
+fn start_dir() -> PathBuf {
+    let arg = std::env::args().nth(1).map(|a| match a.strip_prefix("file://") {
+        Some(p) => PathBuf::from(places::decode(p)),
+        None => PathBuf::from(a),
+    });
+    match arg {
+        Some(p) if p.is_dir() => std::path::absolute(&p).unwrap_or(p),
+        Some(p) if p.is_file() => p.parent().map(Path::to_path_buf).unwrap_or_else(places::home),
+        _ => places::home(),
+    }
+}
+
+impl Files {
+    fn boot() -> (Self, Task<Message>) {
+        let prefs = Prefs::load();
+        let mut files = Files {
+            dir: PathBuf::new(),
+            back: Vec::new(),
+            forward: Vec::new(),
+            all: Vec::new(),
+            visible: Vec::new(),
+            selected: Vec::new(),
+            anchor: None,
+            error: None,
+            folder: FolderPrefs::default(),
+            prefs,
+            location: None,
+            menu: None,
+            notice: None,
+            typeahead: (String::new(), Instant::now()),
+            modifiers: Modifiers::default(),
+            width: 1100.0,
+            stamp: None,
+            theme_id: fellowship_theme::current().0.id.clone(),
+            mime: mime::Database::load(),
+            icons: icons::FileIcons::load(),
+            places: places::all(),
+        };
+        files.load(start_dir());
+        (files, Task::none())
+    }
+
+    /// Show a folder. A folder that can't be read leaves the view where it
+    /// was and says why (old Nautilus showed a dialog).
+    fn load(&mut self, dir: PathBuf) -> bool {
+        match folder::read(&dir, &self.mime) {
+            Ok(all) => {
+                self.stamp = folder::stamp(&dir);
+                self.folder = self.prefs.folder(&dir);
+                self.dir = dir;
+                self.all = all;
+                self.error = None;
+                self.refilter(&[]);
+                true
+            }
+            Err(why) => {
+                if self.dir.as_os_str().is_empty() {
+                    self.dir = dir;
+                    self.error = Some(why);
+                } else {
+                    self.notice(why);
+                }
+                false
+            }
+        }
+    }
+
+    /// Filter and sort again, keeping the named items selected.
+    fn refilter(&mut self, keep: &[String]) {
+        let mut visible: Vec<Entry> = self.all.iter().filter(|e| self.prefs.show_hidden || !e.hidden).cloned().collect();
+        folder::sort(&mut visible, self.folder.sort, self.folder.reverse, &self.mime);
+        self.selected = visible.iter().map(|e| keep.contains(&e.name)).collect();
+        self.visible = visible;
+        self.anchor = self.selected.iter().position(|s| *s);
+    }
+
+    fn selected_names(&self) -> Vec<String> {
+        self.visible.iter().zip(&self.selected).filter(|(_, s)| **s).map(|(e, _)| e.name.clone()).collect()
+    }
+
+    fn go(&mut self, dir: PathBuf) -> Task<Message> {
+        if dir == self.dir {
+            return self.reload();
+        }
+        let from = self.dir.clone();
+        if self.load(dir) {
+            self.back.push(from);
+            self.forward.clear();
+        }
+        self.scroll_top()
+    }
+
+    fn reload(&mut self) -> Task<Message> {
+        let keep = self.selected_names();
+        if let Ok(all) = folder::read(&self.dir, &self.mime) {
+            self.all = all;
+            self.stamp = folder::stamp(&self.dir);
+            self.error = None;
+        }
+        self.places = places::all();
+        self.refilter(&keep);
+        Task::none()
+    }
+
+    fn scroll_top(&self) -> Task<Message> {
+        iced::widget::operation::snap_to(VIEW_ID, iced::widget::scrollable::RelativeOffset::START)
+    }
+
+    pub fn notice(&mut self, words: impl Into<String>) {
+        self.notice = Some((words.into(), Instant::now()));
+    }
+
+    fn set_folder_prefs(&mut self, f: impl FnOnce(&mut FolderPrefs)) {
+        let keep = self.selected_names();
+        f(&mut self.folder);
+        self.prefs.set_folder(&self.dir.clone(), self.folder);
+        self.refilter(&keep);
+    }
+
+    /// Columns in the icon view, from the window's width.
+    pub fn columns(&self) -> usize {
+        let pane = if self.prefs.side_pane { 220.0 } else { 0.0 };
+        (((self.width - pane - 24.0) / view::cell_width(self.folder.zoom)).floor() as usize).max(1)
+    }
+
+    fn select_only(&mut self, i: usize) -> Task<Message> {
+        for s in &mut self.selected {
+            *s = false;
+        }
+        if let Some(s) = self.selected.get_mut(i) {
+            *s = true;
+            self.anchor = Some(i);
+        }
+        self.scroll_to(i)
+    }
+
+    fn scroll_to(&self, i: usize) -> Task<Message> {
+        let rows = match self.folder.view {
+            ViewKind::Icons => self.visible.len().div_ceil(self.columns()),
+            ViewKind::List => self.visible.len(),
+        };
+        let row = match self.folder.view {
+            ViewKind::Icons => i / self.columns(),
+            ViewKind::List => i,
+        };
+        let y = if rows <= 1 { 0.0 } else { row as f32 / (rows - 1) as f32 };
+        iced::widget::operation::snap_to(VIEW_ID, iced::widget::scrollable::RelativeOffset { x: 0.0, y })
+    }
+
+    fn open(&mut self, i: usize) -> Task<Message> {
+        let Some(entry) = self.visible.get(i).cloned() else { return Task::none() };
+        if entry.is_dir {
+            return self.go(entry.path);
+        }
+        open_with_default(&entry.path);
+        self.notice(format!("Opening \u{201c}{}\u{201d}…", entry.name));
+        Task::none()
+    }
+
+    fn submit_location(&mut self) -> Task<Message> {
+        let Some(typed) = self.location.take() else { return Task::none() };
+        let typed = typed.trim();
+        let path = match typed.strip_prefix('~') {
+            Some(rest) => places::home().join(rest.trim_start_matches('/')),
+            None => match typed.strip_prefix("file://") {
+                Some(p) => PathBuf::from(places::decode(p)),
+                None if Path::new(typed).is_absolute() => PathBuf::from(typed),
+                None => self.dir.join(typed),
+            },
+        };
+        if path.is_dir() {
+            self.go(path)
+        } else if path.is_file() {
+            open_with_default(&path);
+            Task::none()
+        } else {
+            self.notice(format!("Couldn't find \u{201c}{typed}\u{201d}. Check the spelling and try again."));
+            Task::none()
+        }
+    }
+
+    fn key(&mut self, event: keyboard::Event) -> Task<Message> {
+        let keyboard::Event::KeyPressed { key, modifiers, text, .. } = event else {
+            if let keyboard::Event::ModifiersChanged(m) = event {
+                self.modifiers = m;
+            }
+            return Task::none();
+        };
+        self.modifiers = modifiers;
+        let ctrl = modifiers.control();
+        let alt = modifiers.alt();
+        let shift = modifiers.shift();
+        if self.menu.is_some() {
+            if key == Key::Named(Named::Escape) {
+                self.menu = None;
+            }
+            return Task::none();
+        }
+        let n = self.visible.len();
+        let current = self.anchor.unwrap_or(0);
+        let msg = match key.as_ref() {
+            Key::Named(Named::Escape) if self.location.is_some() => Some(Message::LocationCancel),
+            Key::Named(Named::Escape) => Some(Message::ClearSelection),
+            Key::Named(Named::ArrowLeft) if alt => Some(Message::Back),
+            Key::Named(Named::ArrowRight) if alt => Some(Message::Forward),
+            Key::Named(Named::ArrowUp) if alt => Some(Message::Up),
+            Key::Named(Named::ArrowDown) if alt => Some(Message::OpenSelection),
+            Key::Named(Named::Home) if alt => Some(Message::Home),
+            Key::Named(Named::Backspace) => Some(Message::Up),
+            Key::Named(Named::Enter) => Some(Message::OpenSelection),
+            Key::Named(Named::F5) => Some(Message::Reload),
+            Key::Named(Named::F9) => Some(Message::ToggleSidePane),
+            Key::Character("l") if ctrl => Some(Message::LocationOpen(self.dir.display().to_string())),
+            Key::Character("r") if ctrl => Some(Message::Reload),
+            Key::Character("h") if ctrl => Some(Message::ToggleHidden),
+            Key::Character("1") if ctrl => Some(Message::SetView(ViewKind::Icons)),
+            Key::Character("2") if ctrl => Some(Message::SetView(ViewKind::List)),
+            Key::Character("+" | "=") if ctrl => Some(Message::ZoomIn),
+            Key::Character("-") if ctrl => Some(Message::ZoomOut),
+            Key::Character("0") if ctrl => Some(Message::ZoomNormal),
+            Key::Character("a") if ctrl => Some(Message::SelectAll),
+            Key::Character("i" | "I") if ctrl && shift => Some(Message::InvertSelection),
+            Key::Character("n") if ctrl && !shift => Some(Message::NewWindow),
+            Key::Character("w" | "q") if ctrl => Some(Message::Close),
+            Key::Character("d") if ctrl => Some(Message::Waiting("Adding bookmarks waits on one question in the design: whether Files writes the shared bookmarks file.")),
+            Key::Character("f") if ctrl => Some(Message::Waiting("Search comes with milestone 4.")),
+            Key::Named(Named::F2) => Some(Message::Waiting("Renaming comes with milestone 2.")),
+            Key::Named(Named::Delete) => Some(Message::Waiting("Moving to the Trash comes with milestone 2.")),
+            Key::Named(Named::ArrowRight | Named::ArrowLeft | Named::ArrowDown | Named::ArrowUp | Named::Home | Named::End
+                | Named::PageDown | Named::PageUp) if n > 0 => {
+                let cols = if self.folder.view == ViewKind::Icons { self.columns() } else { 1 };
+                let page = cols * 6;
+                let next = match key.as_ref() {
+                    _ if self.anchor.is_none() => 0,
+                    Key::Named(Named::ArrowRight) if cols > 1 => (current + 1).min(n - 1),
+                    Key::Named(Named::ArrowLeft) if cols > 1 => current.saturating_sub(1),
+                    Key::Named(Named::ArrowDown) => (current + cols).min(n - 1),
+                    Key::Named(Named::ArrowUp) => current.saturating_sub(cols),
+                    Key::Named(Named::PageDown) => (current + page).min(n - 1),
+                    Key::Named(Named::PageUp) => current.saturating_sub(page),
+                    Key::Named(Named::Home) => 0,
+                    Key::Named(Named::End) => n - 1,
+                    _ => current,
+                };
+                return self.select_only(next);
+            }
+            _ => None,
+        };
+        if let Some(msg) = msg {
+            return self.update(msg);
+        }
+        // Typing a name selects the first match; "/" or "~" types a location.
+        let Some(typed) = text.filter(|t| !ctrl && !alt && !t.chars().any(char::is_control)) else { return Task::none() };
+        if self.typeahead.0.is_empty() && (typed.as_str() == "/" || typed.as_str() == "~") {
+            return self.update(Message::LocationOpen(typed.to_string()));
+        }
+        if self.typeahead.1.elapsed().as_millis() > 1500 {
+            self.typeahead.0.clear();
+        }
+        self.typeahead.0.push_str(&typed);
+        self.typeahead.1 = Instant::now();
+        let wanted = self.typeahead.0.to_lowercase();
+        match self.visible.iter().position(|e| e.name.to_lowercase().starts_with(&wanted)) {
+            Some(i) => self.select_only(i),
+            None => Task::none(),
+        }
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Go(dir) => self.go(dir),
+            Message::Back => match self.back.pop() {
+                Some(dir) => {
+                    let from = self.dir.clone();
+                    if self.load(dir) {
+                        self.forward.push(from);
+                    }
+                    self.scroll_top()
+                }
+                None => Task::none(),
+            },
+            Message::Forward => match self.forward.pop() {
+                Some(dir) => {
+                    let from = self.dir.clone();
+                    if self.load(dir) {
+                        self.back.push(from);
+                    }
+                    self.scroll_top()
+                }
+                None => Task::none(),
+            },
+            Message::Up => match self.dir.parent().map(Path::to_path_buf) {
+                Some(parent) => {
+                    let came_from = self.dir.file_name().map(|n| n.to_string_lossy().into_owned());
+                    let task = self.go(parent);
+                    // Old Nautilus selects the folder you came up from.
+                    match came_from.and_then(|n| self.visible.iter().position(|e| e.name == n)) {
+                        Some(i) => self.select_only(i),
+                        None => task,
+                    }
+                }
+                None => Task::none(),
+            },
+            Message::Home => self.go(places::home()),
+            Message::Reload => self.reload(),
+            Message::Select(i) => {
+                if i >= self.selected.len() {
+                    return Task::none();
+                }
+                if self.modifiers.control() {
+                    self.selected[i] = !self.selected[i];
+                    self.anchor = Some(i);
+                } else if self.modifiers.shift() {
+                    let a = self.anchor.unwrap_or(i);
+                    let (lo, hi) = (a.min(i), a.max(i));
+                    for (k, s) in self.selected.iter_mut().enumerate() {
+                        *s = (lo..=hi).contains(&k);
+                    }
+                } else {
+                    for s in &mut self.selected {
+                        *s = false;
+                    }
+                    self.selected[i] = true;
+                    self.anchor = Some(i);
+                }
+                Task::none()
+            }
+            Message::Open(i) => self.open(i),
+            Message::OpenSelection => {
+                let picked: Vec<usize> = self.selected.iter().enumerate().filter(|(_, s)| **s).map(|(i, _)| i).collect();
+                // One folder opens here; files open in their apps.
+                if let Some(&dir) = picked.iter().find(|&&i| self.visible[i].is_dir) {
+                    return self.open(dir);
+                }
+                for i in picked {
+                    let _ = self.open(i);
+                }
+                Task::none()
+            }
+            Message::ClearSelection => {
+                for s in &mut self.selected {
+                    *s = false;
+                }
+                self.anchor = None;
+                Task::none()
+            }
+            Message::SelectAll => {
+                for s in &mut self.selected {
+                    *s = true;
+                }
+                Task::none()
+            }
+            Message::InvertSelection => {
+                for s in &mut self.selected {
+                    *s = !*s;
+                }
+                Task::none()
+            }
+            Message::SetView(v) => {
+                self.set_folder_prefs(|f| f.view = v);
+                Task::none()
+            }
+            Message::ZoomIn => {
+                self.set_folder_prefs(|f| f.zoom = (f.zoom + 1).min(ZOOMS.len() - 1));
+                Task::none()
+            }
+            Message::ZoomOut => {
+                self.set_folder_prefs(|f| f.zoom = f.zoom.saturating_sub(1));
+                Task::none()
+            }
+            Message::ZoomNormal => {
+                self.set_folder_prefs(|f| f.zoom = prefs::NORMAL_ZOOM);
+                Task::none()
+            }
+            Message::SortBy(key) => {
+                // From the list's headings: the same heading again reverses.
+                self.set_folder_prefs(|f| {
+                    if f.sort == key {
+                        f.reverse = !f.reverse;
+                    } else {
+                        f.sort = key;
+                        f.reverse = false;
+                    }
+                });
+                Task::none()
+            }
+            Message::ToggleReverse => {
+                self.set_folder_prefs(|f| f.reverse = !f.reverse);
+                Task::none()
+            }
+            Message::ToggleHidden => {
+                self.prefs.show_hidden = !self.prefs.show_hidden;
+                self.prefs.save();
+                let keep = self.selected_names();
+                self.refilter(&keep);
+                Task::none()
+            }
+            Message::ToggleSidePane => {
+                self.prefs.side_pane = !self.prefs.side_pane;
+                self.prefs.save();
+                Task::none()
+            }
+            Message::ToggleStatusBar => {
+                self.prefs.status_bar = !self.prefs.status_bar;
+                self.prefs.save();
+                Task::none()
+            }
+            Message::LocationOpen(start) => {
+                self.location = Some(start);
+                Task::batch([iced::widget::operation::focus(LOCATION_ID), iced::widget::operation::move_cursor_to_end(LOCATION_ID)])
+            }
+            Message::LocationEdit(v) => {
+                self.location = Some(v);
+                Task::none()
+            }
+            Message::LocationSubmit => self.submit_location(),
+            Message::LocationCancel => {
+                self.location = None;
+                Task::none()
+            }
+            Message::Menu(m) => {
+                self.menu = if self.menu == m { None } else { m };
+                Task::none()
+            }
+            Message::MenuHover(m) => {
+                if self.menu.is_some() {
+                    self.menu = Some(m);
+                }
+                Task::none()
+            }
+            Message::Pick(inner) => {
+                self.menu = None;
+                self.update(*inner)
+            }
+            Message::Waiting(why) => {
+                self.notice(why);
+                Task::none()
+            }
+            Message::Key(event) => self.key(event),
+            Message::Tick => {
+                // Follow the theme, and changes on disk.
+                let chosen = fellowship_theme::chosen_id();
+                if chosen != self.theme_id {
+                    self.theme_id = chosen;
+                    fellowship_theme::reload();
+                }
+                if self.notice.as_ref().is_some_and(|(_, at)| at.elapsed().as_secs() >= 5) {
+                    self.notice = None;
+                }
+                if folder::stamp(&self.dir) != self.stamp {
+                    return self.reload();
+                }
+                Task::none()
+            }
+            Message::Resized(size) => {
+                self.width = size.width;
+                Task::none()
+            }
+            Message::NewWindow => {
+                if let Ok(exe) = std::env::current_exe() {
+                    if let Ok(mut child) = std::process::Command::new(exe).arg(&self.dir).spawn() {
+                        std::thread::spawn(move || child.wait());
+                    }
+                }
+                Task::none()
+            }
+            Message::Close => iced::exit(),
+            Message::About => {
+                self.notice(format!("Fellowship Files {} — old Nautilus's way of working, rebuilt for FellowshipOS.", env!("CARGO_PKG_VERSION")));
+                Task::none()
+            }
+        }
+    }
+
+    fn title(&self) -> String {
+        view::folder_name(&self.dir)
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        Subscription::batch([
+            keyboard::listen().map(Message::Key),
+            iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::Tick),
+            iced::window::resize_events().map(|(_, size)| Message::Resized(size)),
+        ])
+    }
+
+    fn theme(&self) -> Theme {
+        style::theme()
+    }
+}
+
+/// Open a file in the app the system chose for its type.
+fn open_with_default(path: &Path) {
+    for (program, args) in [("gio", vec!["open"]), ("xdg-open", vec![])] {
+        if let Ok(mut child) = std::process::Command::new(program).args(&args).arg(path).spawn() {
+            std::thread::spawn(move || child.wait());
+            return;
+        }
+    }
+    tracing::warn!("neither gio nor xdg-open could open {}", path.display());
+}
+
+fn main() -> iced::Result {
+    tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).init();
+    let mut window = iced::window::Settings {
+        size: Size::new(1100.0, 720.0),
+        min_size: Some(Size::new(560.0, 360.0)),
+        ..Default::default()
+    };
+    window.platform_specific.application_id = "org.fellowship.Files".into();
+    iced::application(Files::boot, Files::update, view::view)
+        .title(Files::title)
+        .theme(Files::theme)
+        .subscription(Files::subscription)
+        .window(window)
+        .run()
+}

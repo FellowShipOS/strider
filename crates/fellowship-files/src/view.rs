@@ -1,0 +1,362 @@
+//! Drawing the browser window, top to bottom as old Nautilus laid it out:
+//! menu bar, toolbar, location bar, side pane and view, status bar.
+
+use std::path::{Path, PathBuf};
+
+use iced::widget::{button, column, container, mouse_area, row, scrollable, space, stack, text, text_input};
+use iced::{Alignment, Element, Length};
+
+use crate::folder::{self, Entry, SortKey};
+use crate::prefs::{ViewKind, ZOOMS};
+use crate::{Files, LOCATION_ID, MenuId, Message, VIEW_ID, icons, menus, places, style};
+
+const MENU_BAR_HEIGHT: f32 = 32.0;
+
+pub fn cell_width(zoom: usize) -> f32 {
+    (ZOOMS[zoom].1 + 60.0).max(110.0)
+}
+
+/// A folder as a window title or crumb: "chris", "File System", "Trash".
+pub fn folder_name(dir: &Path) -> String {
+    if dir == Path::new("/") {
+        return "File System".into();
+    }
+    if dir == places::trash_files() {
+        return "Trash".into();
+    }
+    dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.display().to_string())
+}
+
+fn entry_icon_names(s: &Files, e: &Entry) -> Vec<String> {
+    if e.is_dir {
+        let mut names = Vec::new();
+        if let Some(special) = places::special_icon(&e.path) {
+            names.push(special.to_string());
+        }
+        names.push("folder".into());
+        return names;
+    }
+    s.mime.icon_names(&e.mime)
+}
+
+fn menu_bar(s: &Files) -> Element<'_, Message> {
+    let mut bar = row![].spacing(0).align_y(Alignment::Center);
+    for (id, label) in menus::TITLES {
+        let open = s.menu == Some(id);
+        let title = button(text(label).size(14))
+            .padding([5, 12])
+            .width(menus::title_width(label))
+            .style(style::bar_button(open))
+            .on_press(Message::Menu(Some(id)));
+        bar = bar.push(mouse_area(title).on_enter(Message::MenuHover(id)));
+    }
+    container(bar).padding([0, 6]).height(MENU_BAR_HEIGHT).align_y(Alignment::Center).width(Length::Fill).style(style::chrome).into()
+}
+
+fn tool<'a>(icon: &str, label: &'a str, on_press: Option<Message>, looks_enabled: bool) -> Element<'a, Message> {
+    let p = style::colours();
+    let colour = if looks_enabled { p.accent } else { p.muted };
+    let body = column![icons::line(icon, 22.0, colour), text(label).size(12)].spacing(3).align_x(Alignment::Center);
+    button(body)
+        .padding([5, 10])
+        .style(style::bar_button(false))
+        .on_press_maybe(on_press)
+        .into()
+}
+
+fn toolbar(s: &Files) -> Element<'_, Message> {
+    let sep = || container(space()).width(1).height(36).style(style::rule);
+    let has_parent = s.dir.parent().is_some();
+    let bar = row![
+        tool("back", "Back", (!s.back.is_empty()).then_some(Message::Back), !s.back.is_empty()),
+        tool("forward", "Forward", (!s.forward.is_empty()).then_some(Message::Forward), !s.forward.is_empty()),
+        tool("up", "Up", has_parent.then_some(Message::Up), has_parent),
+        tool("stop", "Stop", None, false),
+        tool("reload", "Reload", Some(Message::Reload), true),
+        sep(),
+        tool("home", "Home", Some(Message::Home), true),
+        tool("computer", "Computer", Some(Message::Waiting("Computer (your drives) comes with milestone 3.")), false),
+        sep(),
+        tool("search", "Search", Some(Message::Waiting("Search comes with milestone 4.")), false),
+    ]
+    .spacing(2)
+    .align_y(Alignment::Center);
+    container(bar).padding([4, 8]).width(Length::Fill).style(style::chrome).into()
+}
+
+/// The folders from home (or the root) down to the one shown.
+fn crumbs(dir: &Path) -> Vec<PathBuf> {
+    let home = places::home();
+    let stop = if dir.starts_with(&home) { home } else { PathBuf::from("/") };
+    let mut chain = vec![];
+    let mut at = Some(dir);
+    while let Some(d) = at {
+        chain.push(d.to_path_buf());
+        if d == stop {
+            break;
+        }
+        at = d.parent();
+    }
+    chain.reverse();
+    chain
+}
+
+fn location_bar(s: &Files) -> Element<'_, Message> {
+    let p = style::colours();
+    let toggle = button(icons::line("location", 18.0, p.text))
+        .padding(6)
+        .style(style::bar_button(s.location.is_some()))
+        .on_press(match s.location {
+            Some(_) => Message::LocationCancel,
+            None => Message::LocationOpen(s.dir.display().to_string()),
+        });
+    let place: Element<'_, Message> = match &s.location {
+        Some(typed) => text_input("Type a folder or file", typed)
+            .id(LOCATION_ID)
+            .on_input(Message::LocationEdit)
+            .on_submit(Message::LocationSubmit)
+            .style(style::location_input)
+            .size(14)
+            .padding([5, 8])
+            .width(Length::Fill)
+            .into(),
+        None => {
+            let chain = crumbs(&s.dir);
+            let skip = chain.len().saturating_sub(6);
+            let mut bar = row![].spacing(4).align_y(Alignment::Center);
+            if skip > 0 {
+                bar = bar.push(button(text("…").size(14)).padding([4, 8]).style(style::crumb(false)).on_press(Message::Go(chain[skip - 1].clone())));
+            }
+            for (k, dir) in chain.iter().enumerate().skip(skip) {
+                let current = k == chain.len() - 1;
+                let mut label = row![].spacing(6).align_y(Alignment::Center);
+                if let Some(icon) = places::special_icon(dir).filter(|_| k == 0) {
+                    label = label.push(s.icons.view(&[icon.to_string(), "folder".into()], 16.0));
+                }
+                label = label.push(text(folder_name(dir)).size(14));
+                bar = bar.push(button(label).padding([4, 10]).style(style::crumb(current)).on_press(Message::Go(dir.clone())));
+            }
+            scrollable(bar).direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(0).scroller_width(0))).width(Length::Fill).into()
+        }
+    };
+    let f = &s.folder;
+    let zoom = row![
+        button(icons::line("zoom-out", 18.0, p.text)).padding(5).style(style::bar_button(false)).on_press_maybe((f.zoom > 0).then_some(Message::ZoomOut)),
+        button(text(format!("{}%", ZOOMS[f.zoom].0)).size(13)).padding([4, 6]).style(style::bar_button(false)).on_press(Message::ZoomNormal),
+        button(icons::line("zoom-in", 18.0, p.text)).padding(5).style(style::bar_button(false)).on_press_maybe((f.zoom + 1 < ZOOMS.len()).then_some(Message::ZoomIn)),
+    ]
+    .align_y(Alignment::Center);
+    let views = row![
+        button(icons::line("view-icons", 18.0, p.text)).padding(5).style(style::bar_button(f.view == ViewKind::Icons)).on_press(Message::SetView(ViewKind::Icons)),
+        button(icons::line("view-list", 18.0, p.text)).padding(5).style(style::bar_button(f.view == ViewKind::List)).on_press(Message::SetView(ViewKind::List)),
+    ]
+    .spacing(2);
+    container(row![toggle, place, zoom, views].spacing(10).align_y(Alignment::Center)).padding([6, 10]).width(Length::Fill).style(style::chrome).into()
+}
+
+fn side_pane(s: &Files) -> Element<'_, Message> {
+    let item = |p: &places::Place| -> Element<'_, Message> {
+        let selected = p.path.as_deref() == Some(s.dir.as_path());
+        let msg = match (&p.path, p.waiting) {
+            (Some(path), None) => Message::Go(path.clone()),
+            (_, Some(why)) => Message::Waiting(why),
+            _ => Message::Waiting("Not available."),
+        };
+        let label = if p.waiting.is_some() { text(p.label.clone()).size(14).style(style::muted) } else { text(p.label.clone()).size(14) };
+        button(row![s.icons.view(&[p.icon.to_string(), "folder".into()], 18.0), label].spacing(10).align_y(Alignment::Center))
+            .width(Length::Fill)
+            .padding([5, 10])
+            .style(style::place(selected))
+            .on_press(msg)
+            .into()
+    };
+    let mut list = column![text("Places").size(13).style(style::heading)].spacing(2);
+    for p in &s.places.0 {
+        list = list.push(item(p));
+    }
+    if !s.places.1.is_empty() {
+        list = list.push(container(container(space()).height(1).width(Length::Fill).style(style::rule)).padding([6, 4]));
+        for p in &s.places.1 {
+            list = list.push(item(p));
+        }
+    }
+    container(scrollable(list.padding([10, 8]))).width(220).height(Length::Fill).style(style::chrome).into()
+}
+
+/// A name cut to fit about `lines` lines of a cell.
+fn fit(name: &str, per_line: usize, lines: usize) -> String {
+    let max = per_line * lines;
+    if name.chars().count() <= max {
+        return name.to_string();
+    }
+    let kept: String = name.chars().take(max.saturating_sub(1)).collect();
+    format!("{kept}…")
+}
+
+fn item_count(n: Option<usize>) -> String {
+    match n {
+        Some(1) => "1 item".into(),
+        Some(n) => format!("{n} items"),
+        None => "unreadable".into(),
+    }
+}
+
+fn icon_view(s: &Files) -> Element<'_, Message> {
+    let zoom = s.folder.zoom;
+    let size = ZOOMS[zoom].1;
+    let width = cell_width(zoom);
+    let per_line = ((width - 12.0) / 7.4) as usize;
+    let cols = s.columns();
+    let mut grid = column![].spacing(6);
+    for (r, chunk) in s.visible.chunks(cols).enumerate() {
+        let mut line = row![].spacing(0);
+        for (k, e) in chunk.iter().enumerate() {
+            let i = r * cols + k;
+            let selected = s.selected.get(i).copied().unwrap_or(false);
+            let mut cell = column![s.icons.view(&entry_icon_names(s, e), size), text(fit(&e.name, per_line, 3)).size(13).align_x(Alignment::Center).width(Length::Fill)]
+                .spacing(4)
+                .align_x(Alignment::Center);
+            // More about each item as you zoom in, as old Nautilus did.
+            if zoom >= 4 {
+                let detail = if e.is_dir { item_count(e.items) } else { folder::size_text(e.size) };
+                cell = cell.push(text(detail).size(11).style(style::muted).align_x(Alignment::Center).width(Length::Fill));
+            }
+            if zoom >= 5 {
+                cell = cell.push(text(folder::date_text(e.modified)).size(11).style(style::muted).align_x(Alignment::Center).width(Length::Fill));
+            }
+            let boxed = container(cell).width(width).padding(6).style(style::item(selected));
+            line = line.push(mouse_area(boxed).on_press(Message::Select(i)).on_double_click(Message::Open(i)));
+        }
+        grid = grid.push(line);
+    }
+    grid.padding(12).into()
+}
+
+fn list_view(s: &Files) -> Element<'_, Message> {
+    let size = ZOOMS[s.folder.zoom].2;
+    let heading = |key: SortKey, width: Length| {
+        let mark = if s.folder.sort == key { if s.folder.reverse { "  ▴" } else { "  ▾" } } else { "" };
+        button(text(format!("{}{mark}", key.label())).size(13)).width(width).padding([5, 8]).style(style::bar_button(false)).on_press(Message::SortBy(key))
+    };
+    let header = container(
+        row![
+            heading(SortKey::Name, Length::Fill),
+            heading(SortKey::Size, Length::Fixed(110.0)),
+            heading(SortKey::Type, Length::Fixed(210.0)),
+            heading(SortKey::Modified, Length::Fixed(220.0)),
+        ]
+        .padding([0, 8]),
+    )
+    .style(style::chrome);
+    let mut rows = column![];
+    for (i, e) in s.visible.iter().enumerate() {
+        let selected = s.selected.get(i).copied().unwrap_or(false);
+        let size_text = if e.is_dir { item_count(e.items) } else { folder::size_text(e.size) };
+        let line = row![
+            row![s.icons.view(&entry_icon_names(s, e), size), text(e.name.clone()).size(14)].spacing(8).align_y(Alignment::Center).width(Length::Fill),
+            text(size_text).size(13).width(110),
+            text(s.mime.describe(&e.mime)).size(13).width(210),
+            text(folder::date_text(e.modified)).size(13).width(220),
+        ]
+        .spacing(0)
+        .align_y(Alignment::Center);
+        let boxed = container(line).padding([3, 16]).width(Length::Fill).style(style::row(i, selected));
+        rows = rows.push(mouse_area(boxed).on_press(Message::Select(i)).on_double_click(Message::Open(i)));
+    }
+    column![header, rows].into()
+}
+
+fn content(s: &Files) -> Element<'_, Message> {
+    if let Some(why) = &s.error {
+        return container(text(why.clone()).size(16).style(style::muted)).center(Length::Fill).style(style::view_area).into();
+    }
+    let body: Element<'_, Message> = if s.visible.is_empty() {
+        let words = if s.all.is_empty() {
+            "This folder is empty."
+        } else {
+            "Only hidden items are here. View \u{25b8} Show Hidden Files (Ctrl+H) shows them."
+        };
+        container(text(words).style(style::muted))
+            .padding(24)
+            .into()
+    } else {
+        match s.folder.view {
+            ViewKind::Icons => icon_view(s),
+            ViewKind::List => list_view(s),
+        }
+    };
+    // A click on empty space clears the selection.
+    let scroller = scrollable(body).id(VIEW_ID).width(Length::Fill).height(Length::Fill);
+    container(mouse_area(scroller).on_press(Message::ClearSelection)).width(Length::Fill).height(Length::Fill).style(style::view_area).into()
+}
+
+fn status_text(s: &Files) -> String {
+    if let Some((notice, _)) = &s.notice {
+        return notice.clone();
+    }
+    let picked: Vec<&Entry> = s.visible.iter().zip(&s.selected).filter(|(_, x)| **x).map(|(e, _)| e).collect();
+    match picked.as_slice() {
+        [] => {
+            let n = s.visible.len();
+            let items = if n == 1 { "1 item".to_string() } else { format!("{n} items") };
+            match folder::free_space(&s.dir) {
+                Some(free) => format!("{items}, Free space: {}", folder::size_text(free)),
+                None => items,
+            }
+        }
+        [one] if one.is_dir => format!("\u{201c}{}\u{201d} selected (containing {})", one.name, item_count(one.items)),
+        [one] => format!("\u{201c}{}\u{201d} selected ({})", one.name, folder::size_text(one.size)),
+        many => {
+            let bytes: u64 = many.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
+            format!("{} items selected ({})", many.len(), folder::size_text(bytes))
+        }
+    }
+}
+
+fn dropdown(s: &Files, id: MenuId) -> Element<'_, Message> {
+    let mut list = column![].spacing(1);
+    for it in menus::items(id, s) {
+        if it.rule_before {
+            list = list.push(container(container(space()).height(1).width(Length::Fill).style(style::rule)).padding([4, 6]));
+        }
+        let mark = match it.check {
+            Some(true) => "✓",
+            _ => "",
+        };
+        let label = if it.enabled { text(it.label).size(14) } else { text(it.label).size(14).style(style::muted) };
+        let line = row![text(mark).size(14).width(18), label.width(Length::Fill), text(it.shortcut).size(12).style(style::muted)]
+            .spacing(6)
+            .align_y(Alignment::Center);
+        list = list.push(button(line).width(Length::Fill).padding([6, 10]).style(style::menu_item(it.enabled)).on_press(Message::Pick(Box::new(it.message))));
+    }
+    let left: f32 = 6.0 + menus::TITLES.iter().take_while(|(m, _)| *m != id).map(|(_, l)| menus::title_width(l)).sum::<f32>();
+    column![space().height(MENU_BAR_HEIGHT - 2.0), row![space().width(left), container(list).width(300).padding(6).style(style::menu)]].into()
+}
+
+pub fn view(s: &Files) -> Element<'_, Message> {
+    let mut body = row![];
+    if s.prefs.side_pane {
+        body = body.push(side_pane(s));
+        body = body.push(container(space()).width(1).height(Length::Fill).style(style::rule));
+    }
+    body = body.push(content(s));
+    let mut page = column![
+        menu_bar(s),
+        toolbar(s),
+        container(space()).height(1).width(Length::Fill).style(style::rule),
+        location_bar(s),
+        container(space()).height(1).width(Length::Fill).style(style::rule),
+        body.height(Length::Fill),
+    ];
+    if s.prefs.status_bar || s.notice.is_some() {
+        page = page.push(container(text(status_text(s)).size(13)).padding([5, 12]).width(Length::Fill).style(style::status_bar));
+    }
+    match s.menu {
+        None => page.into(),
+        Some(id) => {
+            // Under the menu bar, a click anywhere closes the menu.
+            let closer = column![space().height(MENU_BAR_HEIGHT), mouse_area(space().width(Length::Fill).height(Length::Fill)).on_press(Message::Menu(None))];
+            stack![page, closer, dropdown(s, id)].into()
+        }
+    }
+}
