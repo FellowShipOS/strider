@@ -3,7 +3,7 @@
 //! file so they match the file dialogs. Network and drives come with
 //! milestone 3 and are listed as waiting.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
 pub struct Place {
@@ -60,20 +60,6 @@ fn dir_icon(key: &str) -> &'static str {
         "PUBLICSHARE" => "folder-publicshare",
         _ => "folder",
     }
-}
-
-/// The icon for a folder that is one of the special ones, if it is.
-pub fn special_icon(path: &Path) -> Option<&'static str> {
-    if path == home() {
-        return Some("user-home");
-    }
-    if path == Path::new("/") {
-        return Some("folder-root");
-    }
-    if path == trash_files() {
-        return Some("user-trash");
-    }
-    user_dirs().iter().find(|(_, p)| p == path).map(|(k, _)| dir_icon(k))
 }
 
 /// `file:///home/chris/Code Projects` (with %20s) and an optional label.

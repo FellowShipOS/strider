@@ -67,6 +67,7 @@ pub enum Message {
     Key(keyboard::Event),
     Tick,
     Resized(Size),
+    Scrolled(f32, f32),
     NewWindow,
     Close,
     About,
@@ -91,6 +92,10 @@ pub struct Files {
     typeahead: (String, Instant),
     modifiers: Modifiers,
     pub width: f32,
+    /// Where the view is scrolled to, and how tall it is: only the rows in
+    /// sight are drawn.
+    pub scroll_y: f32,
+    pub viewport_h: f32,
     stamp: Option<SystemTime>,
     theme_id: String,
     pub mime: mime::Database,
@@ -133,6 +138,8 @@ impl Files {
             typeahead: (String::new(), Instant::now()),
             modifiers: Modifiers::default(),
             width: 1100.0,
+            scroll_y: 0.0,
+            viewport_h: 600.0,
             stamp: None,
             theme_id: fellowship_theme::current().0.id.clone(),
             mime: mime::Database::load(),
@@ -205,7 +212,8 @@ impl Files {
         Task::none()
     }
 
-    fn scroll_top(&self) -> Task<Message> {
+    fn scroll_top(&mut self) -> Task<Message> {
+        self.scroll_y = 0.0;
         iced::widget::operation::snap_to(VIEW_ID, iced::widget::scrollable::RelativeOffset::START)
     }
 
@@ -237,19 +245,19 @@ impl Files {
         self.scroll_to(i)
     }
 
-    fn scroll_to(&self, i: usize) -> Task<Message> {
-        let rows = match self.folder.view {
-            ViewKind::Icons => self.visible.len().div_ceil(self.columns()),
-            ViewKind::List => self.visible.len(),
+    /// Scroll just enough to bring item `i` into sight.
+    fn scroll_to(&mut self, i: usize) -> Task<Message> {
+        let (top, height) = view::item_span(self, i);
+        let y = if top < self.scroll_y {
+            top
+        } else if top + height > self.scroll_y + self.viewport_h {
+            top + height - self.viewport_h
+        } else {
+            return Task::none();
         };
-        let row = match self.folder.view {
-            ViewKind::Icons => i / self.columns(),
-            ViewKind::List => i,
-        };
-        let y = if rows <= 1 { 0.0 } else { row as f32 / (rows - 1) as f32 };
-        iced::widget::operation::snap_to(VIEW_ID, iced::widget::scrollable::RelativeOffset { x: 0.0, y })
+        self.scroll_y = y.max(0.0);
+        iced::widget::operation::scroll_to(VIEW_ID, iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: self.scroll_y })
     }
-
     fn open(&mut self, i: usize) -> Task<Message> {
         let Some(entry) = self.visible.get(i).cloned() else { return Task::none() };
         if entry.is_dir {
@@ -325,7 +333,7 @@ impl Files {
             Key::Character("i" | "I") if ctrl && shift => Some(Message::InvertSelection),
             Key::Character("n") if ctrl && !shift => Some(Message::NewWindow),
             Key::Character("w" | "q") if ctrl => Some(Message::Close),
-            Key::Character("d") if ctrl => Some(Message::Waiting("Adding bookmarks waits on one question in the design: whether Files writes the shared bookmarks file.")),
+            Key::Character("d") if ctrl => Some(Message::Waiting(menus::NO_BOOKMARKS)),
             Key::Character("f") if ctrl => Some(Message::Waiting("Search comes with milestone 4.")),
             Key::Named(Named::F2) => Some(Message::Waiting("Renaming comes with milestone 2.")),
             Key::Named(Named::Delete) => Some(Message::Waiting("Moving to the Trash comes with milestone 2.")),
@@ -334,6 +342,10 @@ impl Files {
                 let cols = if self.folder.view == ViewKind::Icons { self.columns() } else { 1 };
                 let page = cols * 6;
                 let next = match key.as_ref() {
+                    // With nothing selected, End and Page Down still go to
+                    // the end, as old Nautilus did; anything else starts at
+                    // the first item.
+                    Key::Named(Named::End) => n - 1,
                     _ if self.anchor.is_none() => 0,
                     Key::Named(Named::ArrowRight) if cols > 1 => (current + 1).min(n - 1),
                     Key::Named(Named::ArrowLeft) if cols > 1 => current.saturating_sub(1),
@@ -342,7 +354,6 @@ impl Files {
                     Key::Named(Named::PageDown) => (current + page).min(n - 1),
                     Key::Named(Named::PageUp) => current.saturating_sub(page),
                     Key::Named(Named::Home) => 0,
-                    Key::Named(Named::End) => n - 1,
                     _ => current,
                 };
                 return self.select_only(next);
@@ -461,19 +472,19 @@ impl Files {
             }
             Message::SetView(v) => {
                 self.set_folder_prefs(|f| f.view = v);
-                Task::none()
+                self.scroll_top()
             }
             Message::ZoomIn => {
                 self.set_folder_prefs(|f| f.zoom = (f.zoom + 1).min(ZOOMS.len() - 1));
-                Task::none()
+                self.scroll_top()
             }
             Message::ZoomOut => {
                 self.set_folder_prefs(|f| f.zoom = f.zoom.saturating_sub(1));
-                Task::none()
+                self.scroll_top()
             }
             Message::ZoomNormal => {
                 self.set_folder_prefs(|f| f.zoom = prefs::NORMAL_ZOOM);
-                Task::none()
+                self.scroll_top()
             }
             Message::SortBy(key) => {
                 // From the list's headings: the same heading again reverses.
@@ -553,6 +564,11 @@ impl Files {
                 if folder::stamp(&self.dir) != self.stamp {
                     return self.reload();
                 }
+                Task::none()
+            }
+            Message::Scrolled(y, h) => {
+                self.scroll_y = y;
+                self.viewport_h = h;
                 Task::none()
             }
             Message::Resized(size) => {

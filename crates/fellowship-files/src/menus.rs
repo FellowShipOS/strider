@@ -53,6 +53,7 @@ pub fn title_width(label: &str) -> f32 {
     label.len() as f32 * 8.0 + 24.0
 }
 
+pub const NO_BOOKMARKS: &str = "Bookmarks aren\u{2019}t available yet.";
 const M2: &str = "This comes with milestone 2: moving, copying and deleting.";
 const M3: &str = "This comes with milestone 3: drives and the network.";
 const M4: &str = "This comes with milestone 4.";
@@ -111,8 +112,8 @@ pub fn items(id: MenuId, s: &Files) -> Vec<Item> {
         ],
         MenuId::Bookmarks => {
             let mut v = vec![
-                waiting("Add Bookmark", "Ctrl+D", "Adding bookmarks waits on one question in the design: whether Files writes the shared bookmarks file."),
-                waiting("Edit Bookmarks…", "Ctrl+B", "Editing bookmarks waits on the same question."),
+                waiting("Add Bookmark", "Ctrl+D", NO_BOOKMARKS),
+                waiting("Edit Bookmarks…", "Ctrl+B", NO_BOOKMARKS),
             ];
             let mut first = true;
             for p in &s.places.1 {

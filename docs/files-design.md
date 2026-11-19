@@ -155,10 +155,25 @@ Known limits:
 - In a **nested** session the compositor's window key is Alt, so Alt+arrows
   move the window instead of reaching Files; Backspace goes up there. On
   real hardware the window key is Super.
-- Large folders are drawn whole; folders with many thousands of items will
-  be slow until the view draws only what's on screen.
+- Large folders: every item has a fixed height, so both views draw only the
+  rows in sight (and one either side) and still know the folder's full
+  height (2026-11-18). `tests/files.sh` opens a folder of 5,000 photos in
+  about 0.3 s and jumps to the last with End.
 - Folder item counts are read when the folder opens, not in the background
   as old Nautilus did.
+
+## Chris's answers (2026-11-18)
+
+- **Toolbar icons**: keep the matching gold line icons in
+  `assets/icons/files/`.
+- **Folders**: one Fellowship folder design throughout (views, path bar,
+  Places), in `assets/icons/files/folder.svg`, coloured from the theme's
+  accent. Files keep the icon theme's type icons; Trash keeps its trash can.
+- **Bookmarks**: Ctrl+D and the Bookmarks menu say "Bookmarks aren't
+  available yet"; the GTK bookmarks file is read, never written.
+- **Thumbnails and tabs**: left for the next Files walkthrough.
+- **Alt+Up** in a nested session belongs to the compositor; Backspace goes up
+  there, and that's enough for testing.
 
 ## Open questions for Chris
 

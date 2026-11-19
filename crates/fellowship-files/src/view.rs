@@ -16,6 +16,43 @@ pub fn cell_width(zoom: usize) -> f32 {
     (ZOOMS[zoom].1 + 60.0).max(110.0)
 }
 
+/// Every item has a fixed height, so the view can draw only what's in sight
+/// and still know how tall the whole folder is.
+const GRID_PAD: f32 = 12.0;
+const GRID_GAP: f32 = 6.0;
+const NAME_LINE: f32 = 17.0;
+const CAPTION_LINE: f32 = 15.0;
+
+pub fn cell_height(zoom: usize) -> f32 {
+    let captions = (zoom >= 4) as u8 as f32 + (zoom >= 5) as u8 as f32;
+    12.0 + ZOOMS[zoom].1 + 4.0 + 3.0 * NAME_LINE + captions * (CAPTION_LINE + 4.0)
+}
+
+pub fn list_row_height(zoom: usize) -> f32 {
+    ZOOMS[zoom].2.max(18.0) + 10.0
+}
+
+/// Where item `i` sits in the scrolled view: its top and its height.
+pub fn item_span(s: &Files, i: usize) -> (f32, f32) {
+    match s.folder.view {
+        ViewKind::Icons => {
+            let step = cell_height(s.folder.zoom) + GRID_GAP;
+            (GRID_PAD + (i / s.columns()) as f32 * step, cell_height(s.folder.zoom))
+        }
+        ViewKind::List => {
+            let h = list_row_height(s.folder.zoom);
+            (i as f32 * h, h)
+        }
+    }
+}
+
+/// The rows to draw: those in sight, and one either side.
+fn rows_in_sight(s: &Files, rows: usize, top: f32, step: f32) -> std::ops::Range<usize> {
+    let first = ((s.scroll_y - top) / step).floor().max(0.0) as usize;
+    let last = ((s.scroll_y + s.viewport_h - top) / step).ceil().max(0.0) as usize + 1;
+    first.saturating_sub(1).min(rows)..last.min(rows)
+}
+
 /// A folder as a window title or crumb: "chris", "File System", "Trash".
 pub fn folder_name(dir: &Path) -> String {
     if dir == Path::new("/") {
@@ -27,16 +64,14 @@ pub fn folder_name(dir: &Path) -> String {
     dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.display().to_string())
 }
 
-fn entry_icon_names(s: &Files, e: &Entry) -> Vec<String> {
+/// An item's icon: the one Fellowship folder for every folder, the icon
+/// theme's for files.
+fn entry_icon<'a>(s: &Files, e: &Entry, size: f32) -> Element<'a, Message> {
     if e.is_dir {
-        let mut names = Vec::new();
-        if let Some(special) = places::special_icon(&e.path) {
-            names.push(special.to_string());
-        }
-        names.push("folder".into());
-        return names;
+        s.icons.folder(size)
+    } else {
+        s.icons.view(&s.mime.icon_names(&e.mime), size)
     }
-    s.mime.icon_names(&e.mime)
 }
 
 fn menu_bar(s: &Files) -> Element<'_, Message> {
@@ -130,8 +165,8 @@ fn location_bar(s: &Files) -> Element<'_, Message> {
             for (k, dir) in chain.iter().enumerate().skip(skip) {
                 let current = k == chain.len() - 1;
                 let mut label = row![].spacing(6).align_y(Alignment::Center);
-                if let Some(icon) = places::special_icon(dir).filter(|_| k == 0) {
-                    label = label.push(s.icons.view(&[icon.to_string(), "folder".into()], 16.0));
+                if k == 0 {
+                    label = label.push(s.icons.folder(16.0));
                 }
                 label = label.push(text(folder_name(dir)).size(14));
                 bar = bar.push(button(label).padding([4, 10]).style(style::crumb(current)).on_press(Message::Go(dir.clone())));
@@ -163,7 +198,12 @@ fn side_pane(s: &Files) -> Element<'_, Message> {
             _ => Message::Waiting("Not available."),
         };
         let label = if p.waiting.is_some() { text(p.label.clone()).size(14).style(style::muted) } else { text(p.label.clone()).size(14) };
-        button(row![s.icons.view(&[p.icon.to_string(), "folder".into()], 18.0), label].spacing(10).align_y(Alignment::Center))
+        let icon = if p.icon == "user-trash" {
+            s.icons.view(&[p.icon.to_string(), "folder".into()], 18.0)
+        } else {
+            s.icons.folder(18.0)
+        };
+        button(row![icon, label].spacing(10).align_y(Alignment::Center))
             .width(Length::Fill)
             .padding([5, 10])
             .style(style::place(selected))
@@ -205,15 +245,19 @@ fn icon_view(s: &Files) -> Element<'_, Message> {
     let zoom = s.folder.zoom;
     let size = ZOOMS[zoom].1;
     let width = cell_width(zoom);
+    let height = cell_height(zoom);
+    let step = height + GRID_GAP;
     let per_line = ((width - 12.0) / 7.4) as usize;
     let cols = s.columns();
-    let mut grid = column![].spacing(6);
-    for (r, chunk) in s.visible.chunks(cols).enumerate() {
+    let rows = s.visible.len().div_ceil(cols);
+    let range = rows_in_sight(s, rows, GRID_PAD, step);
+    let mut grid = column![space().height(range.start as f32 * step)];
+    for r in range.clone() {
         let mut line = row![].spacing(0);
-        for (k, e) in chunk.iter().enumerate() {
-            let i = r * cols + k;
+        for (k, e) in s.visible.iter().enumerate().skip(r * cols).take(cols) {
+            let i = k;
             let selected = s.selected.get(i).copied().unwrap_or(false);
-            let mut cell = column![s.icons.view(&entry_icon_names(s, e), size), text(fit(&e.name, per_line, 3)).size(13).align_x(Alignment::Center).width(Length::Fill)]
+            let mut cell = column![entry_icon(s, e, size), text(fit(&e.name, per_line, 3)).size(13).align_x(Alignment::Center).width(Length::Fill)]
                 .spacing(4)
                 .align_x(Alignment::Center);
             // More about each item as you zoom in, as old Nautilus did.
@@ -224,21 +268,21 @@ fn icon_view(s: &Files) -> Element<'_, Message> {
             if zoom >= 5 {
                 cell = cell.push(text(folder::date_text(e.modified)).size(11).style(style::muted).align_x(Alignment::Center).width(Length::Fill));
             }
-            let boxed = container(cell).width(width).padding(6).style(style::item(selected));
+            let boxed = container(cell).width(width).height(height).padding(6).clip(true).style(style::item(selected));
             line = line.push(mouse_area(boxed).on_press(Message::Select(i)).on_double_click(Message::Open(i)));
         }
-        grid = grid.push(line);
+        grid = grid.push(container(line).height(step));
     }
-    grid.padding(12).into()
+    grid = grid.push(space().height(rows.saturating_sub(range.end) as f32 * step));
+    grid.padding([GRID_PAD, GRID_PAD]).into()
 }
 
-fn list_view(s: &Files) -> Element<'_, Message> {
-    let size = ZOOMS[s.folder.zoom].2;
+fn list_header(s: &Files) -> Element<'_, Message> {
     let heading = |key: SortKey, width: Length| {
-        let mark = if s.folder.sort == key { if s.folder.reverse { "  ▴" } else { "  ▾" } } else { "" };
+        let mark = if s.folder.sort == key { if s.folder.reverse { "  \u{25b4}" } else { "  \u{25be}" } } else { "" };
         button(text(format!("{}{mark}", key.label())).size(13)).width(width).padding([5, 8]).style(style::bar_button(false)).on_press(Message::SortBy(key))
     };
-    let header = container(
+    container(
         row![
             heading(SortKey::Name, Length::Fill),
             heading(SortKey::Size, Length::Fixed(110.0)),
@@ -247,23 +291,32 @@ fn list_view(s: &Files) -> Element<'_, Message> {
         ]
         .padding([0, 8]),
     )
-    .style(style::chrome);
-    let mut rows = column![];
-    for (i, e) in s.visible.iter().enumerate() {
+    .width(Length::Fill)
+    .style(style::chrome)
+    .into()
+}
+
+fn list_view(s: &Files) -> Element<'_, Message> {
+    let size = ZOOMS[s.folder.zoom].2;
+    let h = list_row_height(s.folder.zoom);
+    let range = rows_in_sight(s, s.visible.len(), 0.0, h);
+    let mut rows = column![space().height(range.start as f32 * h)];
+    for i in range.clone() {
+        let e = &s.visible[i];
         let selected = s.selected.get(i).copied().unwrap_or(false);
         let size_text = if e.is_dir { item_count(e.items) } else { folder::size_text(e.size) };
         let line = row![
-            row![s.icons.view(&entry_icon_names(s, e), size), text(e.name.clone()).size(14)].spacing(8).align_y(Alignment::Center).width(Length::Fill),
+            row![entry_icon(s, e, size), text(e.name.clone()).size(14)].spacing(8).align_y(Alignment::Center).width(Length::Fill),
             text(size_text).size(13).width(110),
             text(s.mime.describe(&e.mime)).size(13).width(210),
             text(folder::date_text(e.modified)).size(13).width(220),
         ]
         .spacing(0)
         .align_y(Alignment::Center);
-        let boxed = container(line).padding([3, 16]).width(Length::Fill).style(style::row(i, selected));
+        let boxed = container(line).padding([0, 16]).height(h).align_y(Alignment::Center).width(Length::Fill).style(style::row(i, selected));
         rows = rows.push(mouse_area(boxed).on_press(Message::Select(i)).on_double_click(Message::Open(i)));
     }
-    column![header, rows].into()
+    rows.push(space().height(s.visible.len().saturating_sub(range.end) as f32 * h)).into()
 }
 
 fn content(s: &Files) -> Element<'_, Message> {
@@ -286,8 +339,17 @@ fn content(s: &Files) -> Element<'_, Message> {
         }
     };
     // A click on empty space clears the selection.
-    let scroller = scrollable(body).id(VIEW_ID).width(Length::Fill).height(Length::Fill);
-    container(mouse_area(scroller).on_press(Message::ClearSelection)).width(Length::Fill).height(Length::Fill).style(style::view_area).into()
+    let scroller = scrollable(body)
+        .id(VIEW_ID)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .on_scroll(|v| Message::Scrolled(v.absolute_offset().y, v.bounds().height));
+    let mut area = column![];
+    if s.folder.view == ViewKind::List && !s.visible.is_empty() {
+        area = area.push(list_header(s));
+    }
+    area = area.push(mouse_area(scroller).on_press(Message::ClearSelection));
+    container(area).width(Length::Fill).height(Length::Fill).style(style::view_area).into()
 }
 
 fn status_text(s: &Files) -> String {
