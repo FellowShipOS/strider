@@ -8,11 +8,13 @@
 
 mod folder;
 mod icons;
+mod md5;
 mod menus;
 mod mime;
 mod places;
 mod prefs;
 mod style;
+mod thumbs;
 mod view;
 
 use std::path::{Path, PathBuf};
@@ -71,6 +73,7 @@ pub enum Message {
     Resized(Size),
     Scrolled(f32, f32),
     Counted(folder::Counted),
+    Thumb(thumbs::Done),
     NewWindow,
     Close,
     About,
@@ -107,7 +110,33 @@ pub struct Files {
     pub mime: mime::Database,
     pub icons: icons::FileIcons,
     pub places: (Vec<places::Place>, Vec<places::Place>),
+    thumbnailer: thumbs::Thumbnailer,
+    /// Thumbnails by picture, with the modification time they show; the
+    /// oldest are let go past `THUMB_LIMIT`.
+    pub thumbs: std::collections::HashMap<PathBuf, Thumb>,
+    thumb_order: std::collections::VecDeque<PathBuf>,
+    /// The pictures last asked for, so the queue only changes when the view
+    /// does.
+    wanted: Vec<PathBuf>,
 }
+
+pub enum Thumb {
+    Waiting { mtime: u64 },
+    Ready { mtime: u64, size: thumbs::Size, handle: iced::widget::image::Handle },
+    Unreadable { mtime: u64 },
+}
+
+impl Thumb {
+    fn mtime(&self) -> u64 {
+        match self {
+            Thumb::Waiting { mtime } | Thumb::Ready { mtime, .. } | Thumb::Unreadable { mtime } => *mtime,
+        }
+    }
+}
+
+/// Thumbnails kept in memory: enough for several screens of the largest
+/// zoom; a 128 px thumbnail is 64 KB.
+const THUMB_LIMIT: usize = 900;
 
 pub const LOCATION_ID: &str = "location";
 pub const VIEW_ID: &str = "view";
@@ -127,6 +156,7 @@ fn start_dir() -> PathBuf {
 impl Files {
     fn boot() -> (Self, Task<Message>) {
         let prefs = Prefs::load();
+        let (thumbnailer, thumb_results) = thumbs::Thumbnailer::start();
         let mut files = Files {
             dir: PathBuf::new(),
             back: Vec::new(),
@@ -153,10 +183,15 @@ impl Files {
             mime: mime::Database::load(),
             icons: icons::FileIcons::load(),
             places: places::all(),
+            thumbnailer,
+            thumbs: std::collections::HashMap::new(),
+            thumb_order: std::collections::VecDeque::new(),
+            wanted: Vec::new(),
         };
         files.load(start_dir());
         let count = files.start_counting();
-        (files, count)
+        files.want_thumbnails();
+        (files, Task::batch([count, Task::run(thumb_results, Message::Thumb)]))
     }
 
     /// Show a folder. A folder that can't be read leaves the view where it
@@ -329,6 +364,7 @@ impl Files {
             return Task::none();
         };
         self.modifiers = modifiers;
+        tracing::debug!(target: "files::timing", key = ?key, "key handled");
         let ctrl = modifiers.control();
         let alt = modifiers.alt();
         let shift = modifiers.shift();
@@ -412,6 +448,63 @@ impl Files {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let started = Instant::now();
+        let task = self.handle(message);
+        self.want_thumbnails();
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        tracing::debug!(target: "files::timing", ms, "update");
+        task
+    }
+
+    /// Ask for thumbnails of the pictures in sight that don't have a current
+    /// one; give up on any that scrolled away before they were started.
+    fn want_thumbnails(&mut self) {
+        let mut wanted = Vec::new();
+        if self.folder.view == ViewKind::Icons {
+            let size = thumbs::Size::for_icon(ZOOMS[self.folder.zoom].1);
+            for i in view::items_in_sight(self) {
+                let e = &self.visible[i];
+                if !folder::thumbnailable(e) {
+                    continue;
+                }
+                let mtime = folder::secs(e.modified);
+                let current = match self.thumbs.get(&e.path) {
+                    Some(Thumb::Ready { mtime: m, size: s, .. }) => *m == mtime && *s == size,
+                    Some(t) => t.mtime() == mtime,
+                    None => false,
+                };
+                if !current {
+                    wanted.push(thumbs::Job { path: e.path.clone(), mtime, size });
+                }
+            }
+        }
+        let paths: Vec<PathBuf> = wanted.iter().map(|j| j.path.clone()).collect();
+        if paths == self.wanted {
+            return;
+        }
+        // Waiting ones that left the view will be asked for again on return.
+        self.thumbs.retain(|p, t| !matches!(t, Thumb::Waiting { .. }) || paths.contains(p));
+        for job in &wanted {
+            self.thumbs.insert(job.path.clone(), Thumb::Waiting { mtime: job.mtime });
+        }
+        self.wanted = paths;
+        self.thumbnailer.want(wanted);
+    }
+
+    fn keep_thumb(&mut self, path: PathBuf, thumb: Thumb) {
+        if self.thumbs.insert(path.clone(), thumb).is_none() || !self.thumb_order.contains(&path) {
+            self.thumb_order.push_back(path);
+        }
+        while self.thumb_order.len() > THUMB_LIMIT {
+            if let Some(old) = self.thumb_order.pop_front() {
+                if !self.wanted.contains(&old) {
+                    self.thumbs.remove(&old);
+                }
+            }
+        }
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Go(dir) => self.go(dir),
             Message::Back => match self.back.pop() {
@@ -595,6 +688,40 @@ impl Files {
                 if folder::stamp(&self.dir) != self.stamp {
                     return self.reload();
                 }
+                // A picture edited in place doesn't change its folder's stamp,
+                // so the ones in sight are looked at themselves.
+                if self.folder.view == ViewKind::Icons {
+                    for i in view::items_in_sight(self) {
+                        if !folder::thumbnailable(&self.visible[i]) {
+                            continue;
+                        }
+                        let path = self.visible[i].path.clone();
+                        if let Ok(meta) = std::fs::metadata(&path) {
+                            let modified = meta.modified().ok();
+                            if modified != self.visible[i].modified {
+                                for e in self.all.iter_mut().chain(self.visible.iter_mut()).filter(|e| e.path == path) {
+                                    e.modified = modified;
+                                    e.size = meta.len();
+                                }
+                            }
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::Thumb(done) => {
+                tracing::debug!(target: "files::thumbs", file = %done.path.display(), ms = done.ms, from_cache = done.from_cache, ok = done.pixels.is_some(), "thumbnail");
+                // A thumbnail for a picture that has changed since is dropped.
+                let current = self.all.iter().find(|e| e.path == done.path).map(|e| folder::secs(e.modified));
+                if current != Some(done.mtime) {
+                    return Task::none();
+                }
+                self.wanted.retain(|p| *p != done.path);
+                let thumb = match done.pixels {
+                    Some((w, h, rgba)) => Thumb::Ready { mtime: done.mtime, size: done.size, handle: iced::widget::image::Handle::from_rgba(w, h, rgba) },
+                    None => Thumb::Unreadable { mtime: done.mtime },
+                };
+                self.keep_thumb(done.path, thumb);
                 Task::none()
             }
             Message::Counted(batch) => {

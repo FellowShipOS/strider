@@ -210,6 +210,20 @@ pub fn free_space(dir: &Path) -> Option<u64> {
     (unsafe { libc::statvfs(c.as_ptr(), &mut st) } == 0).then(|| st.f_bavail as u64 * st.f_frsize as u64)
 }
 
+/// Seconds since 1970, as the thumbnail cache records modification times.
+pub fn secs(t: Option<SystemTime>) -> u64 {
+    t.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Whether Files makes a thumbnail for this kind of file.
+pub fn thumbnailable(e: &Entry) -> bool {
+    !e.is_dir
+        && matches!(
+            e.mime.as_str(),
+            "image/jpeg" | "image/png" | "image/webp" | "image/gif" | "image/bmp" | "image/tiff" | "image/x-tga"
+        )
+}
+
 /// A folder's own stamp, which changes when anything is added, removed or
 /// renamed in it: what the view polls to follow changes on disk.
 pub fn stamp(dir: &Path) -> Option<SystemTime> {

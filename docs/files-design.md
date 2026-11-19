@@ -167,6 +167,33 @@ Known limits:
   a folder of 2,000 folders shows within about 0.1 s while its counts take
   4.3 s.
 
+## Thumbnails (2026-11-18)
+
+Pictures (JPEG, PNG, WebP, GIF, BMP, TIFF, TGA) show themselves in the icon
+view.
+
+- **Only what's in sight.** After every change to the view, Files asks for
+  thumbnails of the pictures drawn now; the queue is replaced, not added to,
+  so scrolling past a thousand photos doesn't leave a thousand jobs behind.
+  A few worker threads (half the cores, at most four) make them; nothing heavy
+  runs on the window's thread.
+- **The shared cache.** Thumbnails are kept in the freedesktop thumbnail
+  cache (`$XDG_CACHE_HOME/thumbnails/normal`, 128 px, or `large`, 256 px,
+  above 128 px icons), named by the MD5 of the picture's URI and stamped with
+  `Thumb::URI` and `Thumb::MTime`, so other file managers and file dialogs
+  share them. Files are written owner-only and swapped into place whole.
+  In memory, the newest 900 are kept.
+- **Never stale.** A cached thumbnail is used only when its `Thumb::MTime`
+  matches the picture. Pictures in sight are checked once a second, so a
+  picture edited in place (which doesn't change its folder) gets a new
+  thumbnail within about a second.
+- **Until it's ready**, or if the picture can't be read (or is over 64 MB),
+  the file keeps its type icon. Folders stay the gold Fellowship folder.
+- **Measured** (`tests/files.sh` step 9, 5,000 camera-sized 3000×2000 JPEGs,
+  Page Down 40 times 60 ms apart): on the first visit, nothing cached, the
+  slowest key waited 16 ms (median 5 ms) while 887 thumbnails were made
+  behind it; cached, 8 ms. Building the view never took more than 1.6 ms.
+
 ## Chris's answers (2026-11-18)
 
 - **Toolbar icons**: keep the matching gold line icons in
@@ -177,7 +204,8 @@ Known limits:
   like the tree on the dock. Files keep the icon theme's type icons; Trash keeps its trash can.
 - **Bookmarks**: Ctrl+D and the Bookmarks menu say "Bookmarks aren't
   available yet"; the GTK bookmarks file is read, never written.
-- **Thumbnails and tabs**: left for the next Files walkthrough.
+- **Thumbnails**: built 2026-11-18 (below). **Tabs**: still left for a
+  later walkthrough.
 - **Alt+Up** in a nested session belongs to the compositor; Backspace goes up
   there, and that's enough for testing.
 

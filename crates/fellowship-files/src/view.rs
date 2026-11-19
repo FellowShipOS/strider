@@ -46,6 +46,19 @@ pub fn item_span(s: &Files, i: usize) -> (f32, f32) {
     }
 }
 
+/// The items drawn now, by index: the rows in sight and one either side.
+pub fn items_in_sight(s: &Files) -> std::ops::Range<usize> {
+    match s.folder.view {
+        ViewKind::Icons => {
+            let cols = s.columns();
+            let rows = s.visible.len().div_ceil(cols);
+            let r = rows_in_sight(s, rows, GRID_PAD, cell_height(s.folder.zoom) + GRID_GAP);
+            (r.start * cols).min(s.visible.len())..(r.end * cols).min(s.visible.len())
+        }
+        ViewKind::List => rows_in_sight(s, s.visible.len(), 0.0, list_row_height(s.folder.zoom)),
+    }
+}
+
 /// The rows to draw: those in sight, and one either side.
 fn rows_in_sight(s: &Files, rows: usize, top: f32, step: f32) -> std::ops::Range<usize> {
     let first = ((s.scroll_y - top) / step).floor().max(0.0) as usize;
@@ -62,6 +75,21 @@ pub fn folder_name(dir: &Path) -> String {
         return "Trash".into();
     }
     dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.display().to_string())
+}
+
+/// In the icon view, a picture shows itself once its thumbnail is ready and
+/// current; until then, or if it can't be read, it shows its type icon.
+fn picture_or_icon<'a>(s: &Files, e: &Entry, size: f32) -> Element<'a, Message> {
+    if let Some(crate::Thumb::Ready { mtime, handle, .. }) = s.thumbs.get(&e.path) {
+        if *mtime == folder::secs(e.modified) {
+            return container(iced::widget::image(handle.clone()).width(size).height(size).content_fit(iced::ContentFit::Contain))
+                .width(size)
+                .height(size)
+                .center(size)
+                .into();
+        }
+    }
+    entry_icon(s, e, size)
 }
 
 /// An item's icon: the one Fellowship folder for every folder, the icon
@@ -257,7 +285,7 @@ fn icon_view(s: &Files) -> Element<'_, Message> {
         for (k, e) in s.visible.iter().enumerate().skip(r * cols).take(cols) {
             let i = k;
             let selected = s.selected.get(i).copied().unwrap_or(false);
-            let mut cell = column![entry_icon(s, e, size), text(fit(&e.name, per_line, 3)).size(13).align_x(Alignment::Center).width(Length::Fill)]
+            let mut cell = column![picture_or_icon(s, e, size), text(fit(&e.name, per_line, 3)).size(13).align_x(Alignment::Center).width(Length::Fill)]
                 .spacing(4)
                 .align_x(Alignment::Center);
             // More about each item as you zoom in, as old Nautilus did.
@@ -397,6 +425,13 @@ fn dropdown(s: &Files, id: MenuId) -> Element<'_, Message> {
 }
 
 pub fn view(s: &Files) -> Element<'_, Message> {
+    let started = std::time::Instant::now();
+    let page = page(s);
+    tracing::debug!(target: "files::timing", ms = started.elapsed().as_secs_f64() * 1000.0, "view");
+    page
+}
+
+fn page(s: &Files) -> Element<'_, Message> {
     let mut body = row![];
     if s.prefs.side_pane {
         body = body.push(side_pane(s));

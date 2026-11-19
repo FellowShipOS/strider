@@ -9,6 +9,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 fellowship-apps.workspace = true
 fellowship-theme.workspace = true
 iced = { version = "0.14", features = ["image", "svg", "tokio"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }
+png = "0.18"
 libc = "0.2"
 serde.workspace = true
 serde_json.workspace = true
