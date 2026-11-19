@@ -1,21 +1,27 @@
 //! Strider (crate and binary `fellowship-files`, app id
 //! `org.fellowship.Files`): a file manager with the feel and the behaviour of old
 //! (GNOME 2) Nautilus, written fresh in Rust (Chris, 2026-11-18). Its
-//! behaviour is specified in docs/files-design.md; this is milestone 1,
-//! browsing: the browser window with its menus, toolbar, path bar and typed
-//! location, icon and list views, the Places pane and the status bar.
+//! behaviour is specified in docs/files-design.md: browsing (milestone 1),
+//! moving things with undo (2), and drives, the network, Open With and
+//! permissions (3).
 //!
-//! `fellowship-files [FOLDER | file:///…]` opens a window on a folder.
+//! `fellowship-files [FOLDER | file:///… | smb://… | network:///]` opens a
+//! window on a place.
 
 mod actions;
+mod apps;
 mod dialogs;
 mod dnd;
 mod folder;
+mod gvfs;
 mod icons;
 mod md5;
 mod menus;
 mod mime;
+mod nas;
+mod net;
 mod ops;
+mod perms;
 mod places;
 mod prefs;
 mod style;
@@ -89,6 +95,7 @@ pub enum Message {
     /// Escape that a text field kept for itself (renaming).
     EscapeCaptured,
     Dnd(dnd::Dnd),
+    Net(net::Net),
 }
 
 pub struct Files {
@@ -148,6 +155,20 @@ pub struct Files {
     /// The item and the place under the pointer, for drops.
     pub over: Option<usize>,
     pub over_place: Option<PathBuf>,
+    // Milestone 3: drives, the network, Open With, permissions.
+    pub gio: gvfs::Gio,
+    pub devices: Vec<gvfs::Device>,
+    pub found: net::Found,
+    req: u64,
+    /// A place asked of GIO that hasn't arrived yet, and how it changes history.
+    pending: Option<(u64, PathBuf, net::Hist)>,
+    /// Why the place shown isn't an ordinary folder, across its top.
+    pub remote_note: Option<String>,
+    pub password: Option<net::PasswordPrompt>,
+    pub question: Option<net::Question>,
+    pub connect: Option<net::ConnectForm>,
+    pub open_with: Option<apps::Chooser>,
+    pub apps: apps::Cache,
 }
 
 pub enum Thumb {
@@ -177,6 +198,7 @@ fn start_dir() -> PathBuf {
         None => PathBuf::from(a),
     });
     match arg {
+        Some(p) if places::is_uri(&p) => p,
         Some(p) if p.is_dir() => std::path::absolute(&p).unwrap_or(p),
         Some(p) if p.is_file() => p.parent().map(Path::to_path_buf).unwrap_or_else(places::home),
         _ => places::home(),
@@ -187,6 +209,7 @@ impl Files {
     fn boot() -> (Self, Task<Message>) {
         let prefs = Prefs::load();
         let (thumbnailer, thumb_results) = thumbs::Thumbnailer::start();
+        let (gio, gio_events) = gvfs::Gio::start();
         let mut files = Files {
             dir: PathBuf::new(),
             back: Vec::new(),
@@ -233,11 +256,39 @@ impl Files {
             drop_ask: None,
             over: None,
             over_place: None,
+            gio,
+            devices: Vec::new(),
+            found: net::Found::default(),
+            req: 0,
+            pending: None,
+            remote_note: None,
+            password: None,
+            question: None,
+            connect: None,
+            open_with: None,
+            apps: apps::Cache::default(),
         };
-        files.load(start_dir());
+        let start = start_dir();
+        let first = if places::is_uri(&start) {
+            files.load(places::home());
+            files.visit(start, net::Hist::Stay)
+        } else {
+            files.load(start);
+            Task::none()
+        };
         let count = files.start_counting();
         files.want_thumbnails();
-        (files, Task::batch([count, Task::run(thumb_results, Message::Thumb)]))
+        (
+            files,
+            Task::batch([
+                first,
+                test_ask(),
+                count,
+                Task::run(thumb_results, Message::Thumb),
+                Task::run(gio_events, |e| Message::Net(net::Net::Gio(e))),
+                Task::run(nas::browse(), |e| Message::Net(net::Net::Nas(e))),
+            ]),
+        )
     }
 
     /// Show a folder. A folder that can't be read leaves the view where it
@@ -253,6 +304,7 @@ impl Files {
                 self.dir = dir;
                 self.all = all;
                 self.error = None;
+                self.remote_note = None;
                 self.refilter(&[]);
                 true
             }
@@ -285,17 +337,63 @@ impl Files {
         if dir == self.dir {
             return self.reload();
         }
+        self.visit(dir, net::Hist::Go)
+    }
+
+    /// Show a place, changing Back and Forward as `hist` says. Places that
+    /// aren't on disk arrive later, through GIO.
+    pub fn visit(&mut self, dir: PathBuf, hist: net::Hist) -> Task<Message> {
+        if places::is_uri(&dir) {
+            return self.visit_remote(dir, hist);
+        }
+        self.pending = None;
         let from = self.dir.clone();
-        if self.load(dir) {
-            self.back.push(from);
-            self.forward.clear();
+        if dir != from && self.load(dir) {
+            self.history(from, hist);
+        } else if hist == net::Hist::Stay {
+            return self.reload();
         }
         Task::batch([self.scroll_top(), self.start_counting()])
+    }
+
+    fn history(&mut self, from: PathBuf, hist: net::Hist) {
+        match hist {
+            net::Hist::Go => {
+                self.back.push(from);
+                self.forward.clear();
+            }
+            net::Hist::Back => self.forward.push(from),
+            net::Hist::Forward => self.back.push(from),
+            net::Hist::Stay => {}
+        }
+    }
+
+    /// A place listed through GIO (or built here, like Computer) arrives.
+    pub fn arrive(&mut self, dir: PathBuf, all: Vec<Entry>, hist: net::Hist, note: Option<String>) {
+        let names: Vec<&str> = all.iter().map(|e| e.name.as_str()).collect();
+        tracing::info!(place = %dir.display(), items = ?names, note = note.as_deref().unwrap_or(""), "place shown");
+        let from = self.dir.clone();
+        let moved = dir != from;
+        self.shown_at = Instant::now();
+        self.stamp = None;
+        self.folder = self.prefs.folder(&dir);
+        self.dir = dir;
+        self.all = all;
+        self.error = None;
+        self.remote_note = note;
+        let keep = if moved { Vec::new() } else { self.selected_names() };
+        self.refilter(&keep);
+        if moved {
+            self.history(from, hist);
+        }
     }
 
     /// Count the items in this folder's subfolders in the background,
     /// those in view first. Anything already counted keeps its number.
     fn start_counting(&mut self) -> Task<Message> {
+        if self.is_remote() {
+            return Task::none();
+        }
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         let mut dirs: Vec<PathBuf> = self.visible.iter().filter(|e| e.is_dir && e.items == Count::Pending).map(|e| e.path.clone()).collect();
         dirs.extend(self.all.iter().filter(|e| e.is_dir && e.hidden && e.items == Count::Pending && !self.prefs.show_hidden).map(|e| e.path.clone()));
@@ -306,6 +404,10 @@ impl Files {
     }
 
     fn reload(&mut self) -> Task<Message> {
+        self.apps.clear();
+        if self.is_remote() {
+            return self.visit(self.dir.clone(), net::Hist::Stay);
+        }
         let keep = self.selected_names();
         if let Ok(mut all) = folder::read(&self.dir, &self.mime) {
             // Folders already counted keep their numbers; only new ones wait.
@@ -375,6 +477,11 @@ impl Files {
         if entry.is_dir {
             return self.go(entry.path);
         }
+        if places::is_uri(&entry.path) {
+            self.gio.send(gvfs::Command::OpenUri(entry.path.to_string_lossy().into_owned()));
+            self.notice(format!("Opening \u{201c}{}\u{201d}…", entry.name));
+            return Task::none();
+        }
         open_with_default(&entry.path);
         self.notice(format!("Opening \u{201c}{}\u{201d}…", entry.name));
         Task::none()
@@ -383,6 +490,9 @@ impl Files {
     fn submit_location(&mut self) -> Task<Message> {
         let Some(typed) = self.location.take() else { return Task::none() };
         let typed = typed.trim();
+        if places::is_uri(Path::new(typed)) && !typed.starts_with("file://") {
+            return self.go(PathBuf::from(typed));
+        }
         let path = match typed.strip_prefix('~') {
             Some(rest) => places::home().join(rest.trim_start_matches('/')),
             None => match typed.strip_prefix("file://") {
@@ -420,7 +530,32 @@ impl Files {
             }
             return Task::none();
         }
-        let dialog = self.confirm.is_some() || self.conflict.is_some() || self.properties.is_some();
+        if key == Key::Named(Named::Escape) {
+            if self.password.is_some() {
+                return self.update(Message::Net(net::Net::PasswordAnswer(false)));
+            }
+            if self.question.is_some() {
+                return self.update(Message::Net(net::Net::Choose(None)));
+            }
+            if self.connect.is_some() {
+                return self.update(Message::Net(net::Net::ConnectCancel));
+            }
+            if self.open_with.is_some() {
+                return self.update(Message::Act(Action::OpenWithCancel));
+            }
+        }
+        if key == Key::Named(Named::Enter) {
+            if self.password.is_some() {
+                return self.update(Message::Net(net::Net::PasswordAnswer(true)));
+            }
+            if self.connect.is_some() {
+                return self.update(Message::Net(net::Net::ConnectSubmit));
+            }
+            if self.open_with.as_ref().is_some_and(|c| c.chosen.is_some()) {
+                return self.update(Message::Act(Action::OpenWithChosen));
+            }
+        }
+        let dialog = self.confirm.is_some() || self.conflict.is_some() || self.properties.is_some() || self.password.is_some() || self.question.is_some() || self.connect.is_some() || self.open_with.is_some();
         if dialog && key != Key::Named(Named::Escape) {
             if key == Key::Named(Named::Enter) && self.confirm.is_some() {
                 return self.update(Message::Act(Action::Confirm(true)));
@@ -541,7 +676,7 @@ impl Files {
     /// one; give up on any that scrolled away before they were started.
     fn want_thumbnails(&mut self) {
         let mut wanted = Vec::new();
-        if self.folder.view == ViewKind::Icons {
+        if self.folder.view == ViewKind::Icons && !self.is_remote() {
             let size = thumbs::Size::for_icon(ZOOMS[self.folder.zoom].1);
             for i in view::items_in_sight(self) {
                 let e = &self.visible[i];
@@ -589,26 +724,14 @@ impl Files {
         match message {
             Message::Go(dir) => self.go(dir),
             Message::Back => match self.back.pop() {
-                Some(dir) => {
-                    let from = self.dir.clone();
-                    if self.load(dir) {
-                        self.forward.push(from);
-                    }
-                    Task::batch([self.scroll_top(), self.start_counting()])
-                }
+                Some(dir) => self.visit(dir, net::Hist::Back),
                 None => Task::none(),
             },
             Message::Forward => match self.forward.pop() {
-                Some(dir) => {
-                    let from = self.dir.clone();
-                    if self.load(dir) {
-                        self.back.push(from);
-                    }
-                    Task::batch([self.scroll_top(), self.start_counting()])
-                }
+                Some(dir) => self.visit(dir, net::Hist::Forward),
                 None => Task::none(),
             },
-            Message::Up => match self.dir.parent().map(Path::to_path_buf) {
+            Message::Up => match places::parent(&self.dir) {
                 Some(parent) => {
                     let came_from = self.dir.file_name().map(|n| n.to_string_lossy().into_owned());
                     let task = self.go(parent);
@@ -776,7 +899,7 @@ impl Files {
                 if self.notice.as_ref().is_some_and(|(_, at)| at.elapsed().as_secs() >= 5) {
                     self.notice = None;
                 }
-                if folder::stamp(&self.dir) != self.stamp {
+                if !self.is_remote() && folder::stamp(&self.dir) != self.stamp {
                     return self.reload();
                 }
                 // A picture edited in place doesn't change its folder's stamp,
@@ -856,6 +979,7 @@ impl Files {
                 Task::none()
             }
             Message::Dnd(event) => self.dnd(event),
+            Message::Net(action) => self.net(action),
             Message::EscapeCaptured => {
                 if self.renaming.is_some() {
                     self.renaming = None;
@@ -874,6 +998,11 @@ impl Files {
 
     fn title(&self) -> String {
         view::folder_name(&self.dir)
+    }
+
+    /// Where Up goes, if anywhere.
+    pub fn parent(&self) -> Option<PathBuf> {
+        places::parent(&self.dir)
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -899,6 +1028,26 @@ impl Files {
     fn theme(&self) -> Theme {
         style::theme()
     }
+}
+
+/// Test-only (`tests/strider-net.sh`): `FELLOWSHIP_FILES_TEST_ASK=password`
+/// shows the password prompt a Windows share would, for a machine with no
+/// SMB backend to ask for real. Its answer goes to no operation.
+fn test_ask() -> Task<Message> {
+    if std::env::var("FELLOWSHIP_FILES_TEST_ASK").as_deref() != Ok("password") {
+        return Task::none();
+    }
+    let ask = gvfs::PasswordAsk {
+        id: u64::MAX,
+        message: "Password required for share media on nas.local".into(),
+        user: String::new(),
+        domain: "WORKGROUP".into(),
+        need_user: true,
+        need_domain: true,
+        anonymous_ok: true,
+        server: "smb://nas.local".into(),
+    };
+    Task::done(Message::Net(net::Net::Gio(gvfs::Event::AskPassword(ask))))
 }
 
 /// Open a file in the app the system chose for its type.

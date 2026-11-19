@@ -5,7 +5,8 @@
 use crate::folder::SortKey;
 use crate::prefs::ViewKind;
 use crate::actions::Action;
-use crate::{Files, MenuId, Message};
+use crate::net::Net;
+use crate::{Files, MenuId, Message, places};
 
 pub struct Item {
     pub label: String,
@@ -52,20 +53,53 @@ fn undo_label(verb: &str, record: Option<&crate::ops::Record>) -> String {
     }
 }
 
+/// "Open with Ristretto" (the default, Enter), up to three other apps that
+/// say they open the type, and "Open with Other Application…". Folders
+/// open here.
+fn open_items(s: &Files) -> Vec<Item> {
+    let picked: Vec<&crate::folder::Entry> = s.visible.iter().zip(&s.selected).filter(|(_, x)| **x).map(|(e, _)| e).collect();
+    let Some(first) = picked.first() else { return vec![item("Open", "Enter", Message::OpenSelection)] };
+    if first.is_dir || picked.iter().any(|e| e.mime != first.mime) {
+        return vec![item("Open", "Enter", Message::OpenSelection)];
+    }
+    let apps = s.apps.for_type(&first.mime);
+    let mut v = Vec::new();
+    match &apps.default {
+        Some(app) => v.push(item(format!("Open with {}", app.name), "Enter", Message::OpenSelection)),
+        None => v.push(item("Open", "Enter", Message::OpenSelection)),
+    }
+    for app in apps.others.iter().take(3) {
+        v.push(act(format!("Open with {}", app.name), "", Action::OpenWith(app.id.clone())));
+    }
+    v.push(act("Open with Other Application\u{2026}", "", Action::OpenWithOther));
+    v
+}
+
 /// The right-click menu: for an item (and whatever else is selected with
 /// it), or for empty space in the folder.
 pub fn context(s: &Files, on_item: bool) -> Vec<Item> {
     let trash = s.in_trash();
+    if s.is_remote() {
+        return match on_item {
+            true => vec![item("Open", "Enter", Message::OpenSelection)],
+            false => vec![
+                item("Reload", "F5", Message::Reload),
+                item("Connect to Server\u{2026}", "", Message::Net(Net::ConnectOpen)).rule(),
+            ],
+        };
+    }
     match (on_item, trash) {
-        (true, false) => vec![
-            item("Open", "Enter", Message::OpenSelection),
-            waiting("Open With", "", M3),
+        (true, false) => {
+            let mut v = open_items(s);
+            v.extend([
             act("Cut", "Ctrl+X", Action::Cut).rule(),
             act("Copy", "Ctrl+C", Action::Copy),
             act("Rename…", "F2", Action::StartRename).rule(),
             act("Move to Trash", "Delete", Action::Trash),
             act("Properties", "Alt+Enter", Action::Properties).rule(),
-        ],
+            ]);
+            v
+        }
         (true, true) => vec![
             act("Restore", "", Action::Restore),
             act("Delete Permanently", "Shift+Delete", Action::Delete),
@@ -98,7 +132,6 @@ pub fn title_width(label: &str) -> f32 {
 }
 
 pub const NO_BOOKMARKS: &str = "Bookmarks aren\u{2019}t available yet.";
-const M3: &str = "This comes with milestone 3: drives and the network.";
 const M4: &str = "This comes with milestone 4.";
 
 pub fn items(id: MenuId, s: &Files) -> Vec<Item> {
@@ -110,8 +143,9 @@ pub fn items(id: MenuId, s: &Files) -> Vec<Item> {
                 item("New Window", "Ctrl+N", Message::NewWindow),
                 act("Create Folder", "Shift+Ctrl+N", Action::NewFolder).enabled(!s.in_trash()),
                 item("Open", "Enter", Message::OpenSelection).enabled(any).rule(),
-                waiting("Open With", "", M3),
+                act("Open with Other Application\u{2026}", "", Action::OpenWithOther).enabled(any && !s.is_remote()),
                 item("Open Location…", "Ctrl+L", Message::LocationOpen(s.dir.display().to_string())),
+                item("Connect to Server\u{2026}", "", Message::Net(Net::ConnectOpen)),
                 act("Properties", "Alt+Enter", Action::Properties).rule(),
             ];
             if s.in_trash() {
@@ -155,10 +189,10 @@ pub fn items(id: MenuId, s: &Files) -> Vec<Item> {
         MenuId::Go => vec![
             item("Back", "Alt+Left", Message::Back).enabled(!s.back.is_empty()),
             item("Forward", "Alt+Right", Message::Forward).enabled(!s.forward.is_empty()),
-            item("Open Parent", "Alt+Up", Message::Up).enabled(s.dir.parent().is_some()),
+            item("Open Parent", "Alt+Up", Message::Up).enabled(s.parent().is_some()),
             item("Home Folder", "Alt+Home", Message::Home).rule(),
-            waiting("Computer", "", M3),
-            waiting("Network", "", M3),
+            item("Computer", "", Message::Go(places::COMPUTER.into())),
+            item("Network", "", Message::Go(places::NETWORK.into())),
             item("Location…", "Ctrl+L", Message::LocationOpen(s.dir.display().to_string())),
             waiting("Search for Files…", "Ctrl+F", M4),
             item("Trash", "", Message::Go(crate::places::trash_files())).rule(),

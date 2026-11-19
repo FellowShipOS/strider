@@ -28,6 +28,8 @@ pub enum Record {
     Restored(Vec<PathBuf>),
     /// Links made by a drop, which undo moves to the Trash.
     Linked(Vec<PathBuf>),
+    /// Permissions and groups changed: each item's before and after.
+    Permissions(Vec<crate::perms::Change>),
 }
 
 impl Record {
@@ -41,6 +43,7 @@ impl Record {
             Record::Trashed(_) => "Move to Trash",
             Record::Restored(_) => "Restore",
             Record::Linked(_) => "Make Link",
+            Record::Permissions(_) => "Change Permissions",
         }
     }
 }
@@ -54,6 +57,8 @@ pub enum Job {
     Delete(Vec<PathBuf>),
     /// Reverse a record: undo or redo.
     Reverse(Record),
+    /// A folder's permissions passed on to everything inside it.
+    Enclosed { root: PathBuf, folders: [Option<crate::perms::Access>; 3], files: [Option<crate::perms::Access>; 3], gid: u32 },
 }
 
 impl Job {
@@ -65,6 +70,7 @@ impl Job {
             Job::Restore(v) => format!("Restoring {}", count(v.len())),
             Job::Delete(v) => format!("Deleting {}", count(v.len())),
             Job::Reverse(r) => format!("Undoing {}", r.label()),
+            Job::Enclosed { .. } => "Changing permissions".into(),
         }
     }
 }
@@ -316,6 +322,12 @@ impl Worker {
                 None
             }
             Job::Reverse(record) => self.reverse(record),
+            Job::Enclosed { root, folders, files, gid } => {
+                self.report(&name_of(&root), false);
+                let (changes, errors) = crate::perms::apply_enclosed(&root, folders, files, gid);
+                self.errors.extend(errors);
+                (!changes.is_empty()).then_some(Record::Permissions(changes))
+            }
         }
     }
 
@@ -348,6 +360,11 @@ impl Worker {
                 (!back.is_empty()).then_some(Record::Restored(back))
             }
             Record::Restored(paths) | Record::Linked(paths) => self.run(Job::Trash(paths)),
+            Record::Permissions(changes) => {
+                let (back, errors) = crate::perms::reverse(changes);
+                self.errors.extend(errors);
+                (!back.is_empty()).then_some(Record::Permissions(back))
+            }
         }
     }
 
@@ -573,12 +590,12 @@ mod tests {
 
     fn drain(rx: &mut iced::futures::channel::mpsc::UnboundedReceiver<Event>) -> (Option<Record>, Vec<String>) {
         loop {
-            match rx.try_next() {
-                Ok(Some(Event::Finished { record, errors, .. })) => return (record, errors),
-                Ok(Some(Event::Ask { reply, .. })) => {
+            match rx.try_recv() {
+                Ok(Event::Finished { record, errors, .. }) => return (record, errors),
+                Ok(Event::Ask { reply, .. }) => {
                     reply.0.send((Answer::Skip, false)).unwrap();
                 }
-                Ok(Some(_)) => {}
+                Ok(_) => {}
                 _ => std::thread::sleep(std::time::Duration::from_millis(5)),
             }
         }

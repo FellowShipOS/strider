@@ -18,6 +18,14 @@ Nemo stays in the image until Files can replace it.
 
 Caja (the maintained fork of GNOME 2 Nautilus) was offered and not chosen.
 
+### Milestone 3 decisions (Chris, 2026-11-19)
+
+| Question | Decision |
+| --- | --- |
+| Drives and shares | **GIO / GVfs**, as Nemo and the GTK dialogs use. The desktop image lists `gvfs-backends`, `gvfs-fuse` and `udisks2` itself so they stay when Nemo goes |
+| Saved share passwords | **Session only for now.** "Remember until you log out" works; "Remember forever" is shown greyed, waiting for the login keyring |
+| Finding a FellowshipNAS | **The NAS advertises itself**: `fellowship-nas-smb` ships an Avahi service, `_fellowship-nas._tcp` (port 445, `admin-port=443`), and Strider lists those machines first under Network |
+
 ## The behaviour to match
 
 This is old Nautilus as people used it in the GNOME 2.2x years, written down
@@ -133,9 +141,10 @@ opens a folder and closes the one you came from.
    folder, rename, copy/cut/paste, drag and drop, Trash (and restore),
    deleting for good, the File Operations panel, the name-conflict dialog,
    Properties: Basic, right-click menus, and **undo and redo** (below).
-3. **Drives and network.** USB drives and disks (mount, eject), network
-   places through GIO, FellowshipOS NAS shares, Open With and the
-   Permissions tab.
+3. **Drives and network** — *built 2026-11-19* (`tests/strider-net.sh`).
+   USB drives and disks (mount, eject), Computer, Network with FellowshipNAS
+   machines first, Connect to Server, share passwords, Open With and the
+   Permissions tab (below).
 4. **The rest of old Nautilus.** Spatial mode, compact view, Tree, History,
    Notes and Emblems panes, search, thumbnails.
 5. **Replace Nemo** in the image once Files covers everyday use.
@@ -206,7 +215,7 @@ Known limits:
   still going after half a second shows in a panel with progress and
   Cancel, which removes a half-copied file.
 - **Properties** (Alt+Enter): Basic tab, with a folder's contents counted in
-  the background. Permissions and Open With are shown, marked for milestone 3.
+  the background. Permissions and Open With were added in milestone 3.
 - **Keyboard**: F2 rename, Delete trash, Shift+Delete delete for good
   (asks), Shift+Ctrl+N new folder, Shift+F10 or the Menu key for the
   right-click menu; in dialogs Enter takes the main answer, Escape cancels.
@@ -222,6 +231,73 @@ Known limits of milestone 2:
 - `tests/strider-ops.sh` uses two test-only slowdowns,
   `FELLOWSHIP_FILES_COPY_DELAY_MS` and (in `tests/files.sh`)
   `FELLOWSHIP_FILES_COUNT_DELAY_MS`.
+
+## Milestone 3: drives and the network (2026-11-19)
+
+- **GIO on a thread of its own** (`gvfs.rs`). The window sends it commands
+  and hears back events, so mounting a slow share never freezes the window.
+  It watches GIO's volume monitor and sends the list of drives whenever one
+  comes or goes.
+- **Places that aren't folders** are named by URI and travel through
+  history, the location bar and the title like folders: `computer:///`,
+  `network:///`, `smb://nas.local/`. Typing `smb://…` in the location bar
+  works. A share mounted through GVfs's FUSE bridge opens as an ordinary
+  folder (`/run/user/…/gvfs/smb-share:server=nas.local,share=media`, titled
+  "media on nas.local"), so copy, move, Trash and undo work on it unchanged;
+  Up from a share goes to Network. Without `gvfs-fuse` a share is listed
+  through GIO instead, and a bar says why files can't be changed there.
+- **Side pane**: Places, then **Devices** (each drive, greyed until opened,
+  with an Eject button) and **Network** (connected shares, with Disconnect,
+  and Connect to Server…). Clicking a drive that isn't open mounts it.
+  Ejecting the drive this window is in first steps out to Computer.
+- **Computer** (toolbar, Go menu): File System, each drive, Network.
+- **Network** (Places, Go menu): FellowshipNAS machines first, found over
+  Avahi's D-Bus API (`nas.rs`), then everything GIO's network listing finds,
+  with a NAS listed once even though it also appears as a Windows server.
+  If GIO can't list the network, the NAS machines still show and a bar says
+  why the rest can't.
+- **Connect to Server** (File menu, side pane, right-click in Network): old
+  Nautilus's form: service type (Public FTP, FTP with login, SSH, Windows
+  share, WebDAV, Secure WebDAV, Custom Location), server, then optional
+  port, share, folder, user and domain. It builds the location
+  (`smb://HOME;chris@nas.local/Media/`) and opens it.
+- **Questions a mount asks**: the password prompt (connect anonymously or as
+  a user; username, domain, password; forget immediately / remember until
+  you log out / remember forever, greyed), and GIO's other questions (a
+  server's unknown key, a drive that's busy) with their own choices.
+  "Until you log out" keeps the password in `$XDG_RUNTIME_DIR/strider/`,
+  a file only its owner can read in a folder emptied at logout. A password
+  that stops working is forgotten and asked for again.
+- **Open With**: the right-click menu says "Open with *default app*" (Enter),
+  up to three other apps for the type, then "Open with Other Application…":
+  every app with a filter, and "Remember this application for *type* files",
+  which makes it the default in `mimeapps.list` (shared with every GTK app).
+  Properties has an Open With tab to pick the default.
+- **Permissions tab**, laid out as old Nautilus did: owner; access for the
+  owner, the group and others in words ("Read and write", "Create and delete
+  files"; "Special" for combinations with no name); the group, from the
+  groups the person is in; "Allow executing file as program"; for folders,
+  a File access level per class and "Apply Permissions to Enclosed Files";
+  last changed. Changes apply at once and each is **undoable**, including
+  applying to everything inside a folder (one Ctrl+Z). Someone who isn't the
+  owner sees the settings in words with the reason they can't change them.
+- **Not built or not checked here**:
+  - Opening, mounting and disconnecting real shares, and the password
+    prompt answering a real server: this machine has no GVfs network
+    backends (`gvfs-backends`) or FUSE bridge (`gvfs-fuse`). The test shows
+    the password prompt with a test-only hook and checks that opening a
+    share reports the missing backend; the real round trip waits for the VM
+    or the Dell, where the image has both.
+  - Mounting and ejecting a USB drive: needs a drive (or a VM with one).
+  - "Remember forever" for passwords: waits for the login keyring.
+  - Properties of a share or drive's own entry in Computer and Network.
+
+`tests/strider-net.sh` runs eight steps in a nested session: Computer;
+Network finding a test NAS advert (published on the loopback interface
+only, so it never reaches the network); opening it; Connect to Server; the
+password prompt; Open With with "remember"; the execute checkbox and an
+access level, undone and redone on disk; and a folder applying its
+permissions to what's inside, undone in one step.
 
 ## Thumbnails (2026-11-18)
 

@@ -59,7 +59,8 @@ impl FileIcons {
         if let Some(found) = self.cache.borrow().get(&key) {
             return found.clone();
         }
-        let found = names.iter().find_map(|n| self.files.path(n)).map(|path| {
+        // An app may name its icon by file rather than by theme name.
+        let found = names.iter().find_map(|n| if n.starts_with('/') { Some(std::path::PathBuf::from(n)).filter(|p| p.is_file()) } else { self.files.path(n) }).map(|path| {
             if is_vector(&path) { Handle::Vector(svg::Handle::from_path(path)) } else { Handle::Picture(image::Handle::from_path(path)) }
         });
         self.cache.borrow_mut().insert(key, found.clone());

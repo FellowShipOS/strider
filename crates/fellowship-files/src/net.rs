@@ -1,0 +1,569 @@
+//! The window's side of milestone 3: drives in the side pane and in
+//! Computer, the Network place (FellowshipNAS machines first), Connect to
+//! Server, and the questions a mount asks (a password, a server's key, a
+//! busy drive). The GIO work itself happens in `gvfs`.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+use iced::Task;
+
+use crate::folder::{Count, Entry};
+use crate::gvfs::{self, Command, Device, PasswordReply};
+use crate::{Files, Message, mime, nas, places};
+
+/// How arriving somewhere changes Back and Forward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hist {
+    Go,
+    Back,
+    Forward,
+    /// Reloading: history stays as it is.
+    Stay,
+}
+
+#[derive(Debug, Clone)]
+pub enum Net {
+    Gio(gvfs::Event),
+    Nas(nas::Event),
+    /// Open a drive from the side pane: mount it first if need be.
+    OpenDevice(String),
+    Eject(String),
+    PasswordUser(String),
+    PasswordDomain(String),
+    PasswordText(String),
+    PasswordAnonymous(bool),
+    PasswordRemember(bool),
+    /// Connect (true) or Cancel.
+    PasswordAnswer(bool),
+    Choose(Option<i32>),
+    ConnectOpen,
+    ConnectService(Service),
+    ConnectField(Field, String),
+    ConnectSubmit,
+    ConnectCancel,
+}
+
+pub struct PasswordPrompt {
+    pub ask: gvfs::PasswordAsk,
+    pub user: String,
+    pub domain: String,
+    pub password: String,
+    pub anonymous: bool,
+    pub remember: bool,
+}
+
+pub struct Question {
+    pub id: u64,
+    pub message: String,
+    pub choices: Vec<String>,
+}
+
+/// Old Nautilus's "Connect to Server" choices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Service {
+    PublicFtp,
+    Ftp,
+    Ssh,
+    #[default]
+    Windows,
+    WebDav,
+    SecureWebDav,
+    Custom,
+}
+
+impl Service {
+    pub const ALL: [Service; 7] = [Service::PublicFtp, Service::Ftp, Service::Ssh, Service::Windows, Service::WebDav, Service::SecureWebDav, Service::Custom];
+
+    fn scheme(self) -> &'static str {
+        match self {
+            Service::PublicFtp | Service::Ftp => "ftp",
+            Service::Ssh => "sftp",
+            Service::Windows => "smb",
+            Service::WebDav => "dav",
+            Service::SecureWebDav => "davs",
+            Service::Custom => "",
+        }
+    }
+
+    pub fn asks_user(self) -> bool {
+        !matches!(self, Service::PublicFtp | Service::Custom)
+    }
+}
+
+impl std::fmt::Display for Service {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Service::PublicFtp => "Public FTP",
+            Service::Ftp => "FTP (with login)",
+            Service::Ssh => "SSH",
+            Service::Windows => "Windows share",
+            Service::WebDav => "WebDAV (HTTP)",
+            Service::SecureWebDav => "Secure WebDAV (HTTPS)",
+            Service::Custom => "Custom Location",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Field {
+    Server,
+    Port,
+    Share,
+    Folder,
+    User,
+    Domain,
+    Location,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ConnectForm {
+    pub service: Service,
+    pub server: String,
+    pub port: String,
+    pub share: String,
+    pub folder: String,
+    pub user: String,
+    pub domain: String,
+    pub location: String,
+    pub error: Option<String>,
+}
+
+fn escape(part: &str) -> String {
+    let mut out = String::new();
+    for b in part.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~!$&'()*+,=:@".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+impl ConnectForm {
+    /// The location the form describes: `smb://WORKGROUP;chris@nas/media/`.
+    pub fn uri(&self) -> Result<String, String> {
+        if self.service == Service::Custom {
+            let typed = self.location.trim();
+            return if typed.contains("://") { Ok(typed.to_string()) } else { Err("Type a location such as smb://server/share.".into()) };
+        }
+        let server = self.server.trim();
+        if server.is_empty() {
+            return Err("Type the server\u{2019}s name or address.".into());
+        }
+        let port = self.port.trim();
+        if !port.is_empty() && port.parse::<u16>().is_err() {
+            return Err("The port is a number from 1 to 65535.".into());
+        }
+        let mut who = String::new();
+        let user = self.user.trim();
+        if self.service.asks_user() && !user.is_empty() {
+            if self.service == Service::Windows && !self.domain.trim().is_empty() {
+                who.push_str(&escape(self.domain.trim()));
+                who.push(';');
+            }
+            who.push_str(&escape(user));
+            who.push('@');
+        }
+        let host = if server.contains(':') && !server.starts_with('[') { format!("[{server}]") } else { server.to_string() };
+        let mut uri = format!("{}://{who}{host}", self.service.scheme());
+        if !port.is_empty() {
+            uri.push(':');
+            uri.push_str(port);
+        }
+        uri.push('/');
+        let mut parts: Vec<&str> = Vec::new();
+        if self.service == Service::Windows {
+            parts.extend(self.share.split('/').filter(|p| !p.is_empty()));
+        }
+        parts.extend(self.folder.split('/').filter(|p| !p.is_empty()));
+        for p in parts {
+            uri.push_str(&escape(p));
+            uri.push('/');
+        }
+        Ok(uri)
+    }
+}
+
+/// What the Network place has found, from GIO and from Avahi.
+#[derive(Default)]
+pub struct Found {
+    /// FellowshipNAS adverts, by name, with where each was seen.
+    pub nas: HashMap<String, (nas::Nas, HashSet<nas::Seen>)>,
+    pub nas_unavailable: Option<String>,
+    /// What GIO's network listing last said.
+    pub others: Vec<gvfs::RemoteItem>,
+}
+
+pub fn place_entry(name: String, path: PathBuf, icon: Vec<String>, note: &str) -> Entry {
+    Entry {
+        name,
+        path,
+        is_dir: true,
+        is_link: false,
+        hidden: false,
+        size: 0,
+        modified: None,
+        mime: mime::DIRECTORY.to_string(),
+        items: Count::Place,
+        icon,
+        note: note.to_string(),
+    }
+}
+
+fn host_of(uri: &str) -> String {
+    uri.split_once("://").map(|(_, r)| r).unwrap_or(uri).split('/').next().unwrap_or("").rsplit('@').next().unwrap_or("").split(':').next().unwrap_or("").trim_end_matches(".local").to_lowercase()
+}
+
+impl Files {
+    pub fn is_remote(&self) -> bool {
+        places::is_uri(&self.dir)
+    }
+
+    /// Open a place named by URI. Most go to the GIO thread and arrive later.
+    pub fn visit_remote(&mut self, dir: PathBuf, hist: Hist) -> Task<Message> {
+        let uri = dir.to_string_lossy().into_owned();
+        if uri == places::COMPUTER {
+            let all = self.computer_entries();
+            self.arrive(dir, all, hist, None);
+            return self.scroll_top();
+        }
+        self.req += 1;
+        let req = self.req;
+        self.pending = Some((req, dir, hist));
+        match uri.strip_prefix(places::VOLUME) {
+            Some(key) => self.gio.send(Command::MountDevice { req, key: format!("volume:{key}") }),
+            None => {
+                if uri == places::NETWORK && hist != Hist::Stay {
+                    // Show the NAS machines at once; GIO's list joins them.
+                    let all = self.network_entries();
+                    self.arrive(PathBuf::from(places::NETWORK), all, hist, None);
+                    self.pending = Some((req, PathBuf::from(places::NETWORK), Hist::Stay));
+                }
+                self.gio.send(Command::Open { req, uri });
+            }
+        }
+        Task::none()
+    }
+
+    fn computer_entries(&self) -> Vec<Entry> {
+        let mut all = vec![place_entry("File System".into(), PathBuf::from("/"), vec!["drive-harddisk".into()], "This computer\u{2019}s own disk")];
+        for d in self.devices.iter().filter(|d| !d.network) {
+            let path = match &d.root {
+                Some(root) => root.clone(),
+                None => PathBuf::from(format!("{}{}", places::VOLUME, d.key.trim_start_matches("volume:"))),
+            };
+            all.push(place_entry(d.name.clone(), path, d.icon.clone(), if d.mounted { "Drive" } else { "Drive, not opened yet" }));
+        }
+        all.push(place_entry("Network".into(), PathBuf::from(places::NETWORK), vec!["network-workgroup".into()], "Other computers"));
+        all
+    }
+
+    fn network_entries(&self) -> Vec<Entry> {
+        let mut nas: Vec<&nas::Nas> = self.found.nas.values().map(|(n, _)| n).collect();
+        nas.sort_by_key(|n| n.name.to_lowercase());
+        let hosts: HashSet<String> = nas.iter().flat_map(|n| [host_of(&n.uri()), n.name.to_lowercase()]).collect();
+        let mut all: Vec<Entry> = nas.iter().map(|n| place_entry(n.name.clone(), PathBuf::from(n.uri()), vec!["network-server".into()], "FellowshipNAS")).collect();
+        for item in &self.found.others {
+            // A NAS also shows up as a plain Windows server: list it once.
+            if hosts.contains(&host_of(&item.uri)) || hosts.contains(&item.name.to_lowercase()) {
+                continue;
+            }
+            all.push(place_entry(item.name.clone(), PathBuf::from(&item.uri), item.icon.clone(), "Server"));
+        }
+        all
+    }
+
+    fn remote_entries(items: &[gvfs::RemoteItem], db: &mime::Database) -> Vec<Entry> {
+        items
+            .iter()
+            .map(|it| {
+                // Ordinary folders keep the Fellowship folder; servers and shares keep theirs.
+                let plain_folder = it.is_dir && it.icon.first().is_some_and(|n| n == "folder" || n == "inode-directory");
+                let icon = if plain_folder { Vec::new() } else { it.icon.clone() };
+                Entry {
+                    name: it.name.clone(),
+                    path: PathBuf::from(&it.uri),
+                    is_dir: it.is_dir,
+                    is_link: false,
+                    hidden: it.hidden || it.name.starts_with('.'),
+                    size: it.size,
+                    modified: None,
+                    mime: if it.is_dir { mime::DIRECTORY.to_string() } else { db.guess(&it.name, false) },
+                    items: Count::Place,
+                    icon: if it.is_dir { icon } else { Vec::new() },
+                    note: String::new(),
+                }
+            })
+            .collect()
+    }
+
+    fn refresh_place(&mut self) {
+        let uri = self.dir.to_string_lossy().into_owned();
+        let all = match uri.as_str() {
+            places::COMPUTER => self.computer_entries(),
+            places::NETWORK => self.network_entries(),
+            _ => return,
+        };
+        let names: Vec<&str> = all.iter().map(|e| e.name.as_str()).collect();
+        tracing::info!(place = %uri, items = ?names, "place shown");
+        let keep: Vec<String> = self.visible.iter().zip(&self.selected).filter(|(_, s)| **s).map(|(e, _)| e.name.clone()).collect();
+        self.all = all;
+        self.refilter(&keep);
+    }
+
+    pub fn net(&mut self, action: Net) -> Task<Message> {
+        match action {
+            Net::Gio(event) => self.gio_event(event),
+            Net::Nas(event) => {
+                match event {
+                    nas::Event::Found(seen, found) => {
+                        tracing::info!(name = %found.name, host = %found.host, "FellowshipNAS found");
+                        self.found.nas.entry(found.name.clone()).or_insert_with(|| (found.clone(), HashSet::new())).1.insert(seen);
+                    }
+                    nas::Event::Lost(seen) => {
+                        if let Some((_, where_)) = self.found.nas.get_mut(&seen.name) {
+                            where_.remove(&seen);
+                            if where_.is_empty() {
+                                self.found.nas.remove(&seen.name);
+                            }
+                        }
+                    }
+                    nas::Event::Unavailable(why) => self.found.nas_unavailable = Some(why),
+                }
+                self.refresh_place();
+                Task::none()
+            }
+            Net::OpenDevice(key) => match self.devices.iter().find(|d| d.key == key).and_then(|d| d.root.clone()) {
+                Some(root) => self.go(root),
+                None => {
+                    let path = PathBuf::from(format!("{}{}", places::VOLUME, key.trim_start_matches("volume:")));
+                    self.go(path)
+                }
+            },
+            Net::Eject(key) => {
+                // Step out of it first, so this window isn't what keeps it busy.
+                if let Some(root) = self.devices.iter().find(|d| d.key == key).and_then(|d| d.root.clone()) {
+                    if self.dir.starts_with(&root) {
+                        let _ = self.go(PathBuf::from(places::COMPUTER));
+                    }
+                }
+                self.gio.send(Command::Eject { key });
+                Task::none()
+            }
+            Net::PasswordUser(v) => self.with_password(|p| p.user = v),
+            Net::PasswordDomain(v) => self.with_password(|p| p.domain = v),
+            Net::PasswordText(v) => self.with_password(|p| p.password = v),
+            Net::PasswordAnonymous(v) => self.with_password(|p| p.anonymous = v),
+            Net::PasswordRemember(v) => self.with_password(|p| p.remember = v),
+            Net::PasswordAnswer(connect) => {
+                let Some(p) = self.password.take() else { return Task::none() };
+                let reply = match (connect, p.anonymous) {
+                    (false, _) => PasswordReply::Cancel,
+                    (true, true) => PasswordReply::Anonymous,
+                    (true, false) => PasswordReply::User { user: p.user, domain: p.domain, password: p.password, remember: p.remember },
+                };
+                if connect {
+                    self.notice(format!("Connecting to {}\u{2026}", p.ask.server));
+                }
+                self.gio.send(Command::Password { id: p.ask.id, reply });
+                Task::none()
+            }
+            Net::Choose(choice) => {
+                if let Some(q) = self.question.take() {
+                    self.gio.send(Command::Choose { id: q.id, choice });
+                }
+                Task::none()
+            }
+            Net::ConnectOpen => {
+                self.connect = Some(ConnectForm::default());
+                iced::widget::operation::focus(CONNECT_SERVER_ID)
+            }
+            Net::ConnectService(service) => {
+                if let Some(f) = &mut self.connect {
+                    f.service = service;
+                    f.error = None;
+                }
+                Task::none()
+            }
+            Net::ConnectField(field, v) => {
+                if let Some(f) = &mut self.connect {
+                    let slot = match field {
+                        Field::Server => &mut f.server,
+                        Field::Port => &mut f.port,
+                        Field::Share => &mut f.share,
+                        Field::Folder => &mut f.folder,
+                        Field::User => &mut f.user,
+                        Field::Domain => &mut f.domain,
+                        Field::Location => &mut f.location,
+                    };
+                    *slot = v;
+                    f.error = None;
+                }
+                Task::none()
+            }
+            Net::ConnectSubmit => {
+                let Some(f) = &mut self.connect else { return Task::none() };
+                match f.uri() {
+                    Ok(uri) => {
+                        self.connect = None;
+                        self.notice(format!("Connecting to {uri}\u{2026}"));
+                        self.go(PathBuf::from(uri))
+                    }
+                    Err(why) => {
+                        f.error = Some(why);
+                        Task::none()
+                    }
+                }
+            }
+            Net::ConnectCancel => {
+                self.connect = None;
+                Task::none()
+            }
+        }
+    }
+
+    fn with_password(&mut self, f: impl FnOnce(&mut PasswordPrompt)) -> Task<Message> {
+        if let Some(p) = &mut self.password {
+            f(p);
+        }
+        Task::none()
+    }
+
+    fn gio_event(&mut self, event: gvfs::Event) -> Task<Message> {
+        match event {
+            gvfs::Event::Devices(list) => {
+                tracing::info!(count = list.len(), "devices");
+                self.devices = list;
+                // A drive that went away takes this window out with it.
+                if !self.is_remote() && !self.dir.exists() {
+                    self.notice(format!("\u{201c}{}\u{201d} isn\u{2019}t here any more.", crate::view::folder_name(&self.dir)));
+                    return self.go(PathBuf::from(places::COMPUTER));
+                }
+                self.refresh_place();
+                Task::none()
+            }
+            gvfs::Event::Local { req, path } => match self.take_pending(req) {
+                Some((_, hist)) => self.visit(path, hist),
+                None => Task::none(),
+            },
+            gvfs::Event::Listed { req, uri, items, note } => {
+                let Some((asked, hist)) = self.take_pending(req) else { return Task::none() };
+                tracing::info!(%uri, items = items.len(), "listed");
+                if asked == PathBuf::from(places::NETWORK) {
+                    self.found.others = items;
+                    let all = self.network_entries();
+                    self.arrive(asked, all, hist, None);
+                } else {
+                    let all = Self::remote_entries(&items, &self.mime);
+                    self.arrive(PathBuf::from(uri), all, hist, note);
+                }
+                Task::none()
+            }
+            gvfs::Event::Failed { req, uri, why } => {
+                let Some((asked, hist)) = self.take_pending(req) else { return Task::none() };
+                tracing::info!(%uri, %why, "couldn't open");
+                if asked == PathBuf::from(places::NETWORK) {
+                    // The NAS machines can still be listed; say why the rest can't.
+                    self.found.others.clear();
+                    let all = self.network_entries();
+                    let note = format!("Other computers can\u{2019}t be listed: {why}");
+                    self.arrive(asked, all, hist, Some(note));
+                } else if !why.is_empty() {
+                    self.notice(why);
+                }
+                Task::none()
+            }
+            gvfs::Event::AskPassword(ask) => {
+                self.password = Some(PasswordPrompt {
+                    user: if ask.user.is_empty() { std::env::var("USER").unwrap_or_default() } else { ask.user.clone() },
+                    domain: ask.domain.clone(),
+                    password: String::new(),
+                    anonymous: false,
+                    remember: false,
+                    ask,
+                });
+                iced::widget::operation::focus(PASSWORD_ID)
+            }
+            gvfs::Event::AskQuestion { id, message, choices } => {
+                self.question = Some(Question { id, message, choices });
+                Task::none()
+            }
+            gvfs::Event::AskDone { id } => {
+                if self.password.as_ref().is_some_and(|p| p.ask.id == id) {
+                    self.password = None;
+                }
+                if self.question.as_ref().is_some_and(|q| q.id == id) {
+                    self.question = None;
+                }
+                Task::none()
+            }
+            gvfs::Event::Notice(words) => {
+                self.notice(words);
+                Task::none()
+            }
+        }
+    }
+
+    fn take_pending(&mut self, req: u64) -> Option<(PathBuf, Hist)> {
+        match &self.pending {
+            Some((r, _, _)) if *r == req => self.pending.take().map(|(_, d, h)| (d, h)),
+            _ => None,
+        }
+    }
+
+    /// Mounted shares, for the side pane's Network section.
+    pub fn shares(&self) -> impl Iterator<Item = &Device> {
+        self.devices.iter().filter(|d| d.network)
+    }
+
+    pub fn drives(&self) -> impl Iterator<Item = &Device> {
+        self.devices.iter().filter(|d| !d.network)
+    }
+}
+
+pub const PASSWORD_ID: &str = "password";
+pub const CONNECT_SERVER_ID: &str = "connect-server";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn form(service: Service) -> ConnectForm {
+        ConnectForm { service, server: "nas.local".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn connect_builds_locations() {
+        let mut f = form(Service::Windows);
+        f.share = "Media".into();
+        f.folder = "Films/2024".into();
+        f.user = "chris".into();
+        f.domain = "HOME".into();
+        assert_eq!(f.uri().unwrap(), "smb://HOME;chris@nas.local/Media/Films/2024/");
+        let mut f = form(Service::Ssh);
+        f.port = "2222".into();
+        f.user = "me".into();
+        assert_eq!(f.uri().unwrap(), "sftp://me@nas.local:2222/");
+        let mut f = form(Service::PublicFtp);
+        f.user = "ignored".into();
+        assert_eq!(f.uri().unwrap(), "ftp://nas.local/");
+        let mut f = form(Service::WebDav);
+        f.folder = "My Files".into();
+        assert_eq!(f.uri().unwrap(), "dav://nas.local/My%20Files/");
+        let mut f = form(Service::SecureWebDav);
+        f.port = "eighty".into();
+        assert!(f.uri().is_err());
+        assert!(form(Service::Custom).uri().is_err());
+        let mut f = form(Service::Ssh);
+        f.server = "fe80::1".into();
+        assert_eq!(f.uri().unwrap(), "sftp://[fe80::1]/");
+    }
+
+    #[test]
+    fn hosts_match_across_adverts() {
+        assert_eq!(host_of("smb://NAS.local/"), "nas");
+        assert_eq!(host_of("smb://chris@nas:445/media"), "nas");
+    }
+}

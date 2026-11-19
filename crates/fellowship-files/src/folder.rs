@@ -20,6 +20,11 @@ pub struct Entry {
     /// For a folder: how many items it holds. Counted in the background
     /// after the folder is shown, so a folder of many folders opens at once.
     pub items: Count,
+    /// For places that aren't files (a drive, a server): the icon theme's
+    /// names for its icon. Empty for files and folders on disk.
+    pub icon: Vec<String>,
+    /// What it is, when the type alone doesn't say: "FellowshipNAS", "Drive".
+    pub note: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +33,8 @@ pub enum Count {
     Pending,
     Items(usize),
     Unreadable,
+    /// A place (a drive, a server), not a folder to count.
+    Place,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
@@ -70,7 +77,7 @@ pub fn read(dir: &Path, db: &Database) -> Result<Vec<Entry>, String> {
         };
         let mime = if is_dir { mime::DIRECTORY.to_string() } else { db.guess(&name, exec) };
         let items = Count::Pending;
-        out.push(Entry { hidden: name.starts_with('.') || name.ends_with('~'), name, path, is_dir, is_link: link, size, modified, mime, items });
+        out.push(Entry { hidden: name.starts_with('.') || name.ends_with('~'), name, path, is_dir, is_link: link, size, modified, mime, items, icon: Vec::new(), note: String::new() });
     }
     Ok(out)
 }

@@ -1,11 +1,15 @@
 //! Everything that floats over the window: the right-click menu, the
-//! "delete for good?" question, the "name already taken" dialog, Properties,
-//! and the panel showing copies and moves in progress.
+//! "delete for good?" question, the "name already taken" dialog, Properties
+//! (Basic, Permissions, Open With), the panel showing copies and moves in
+//! progress, and milestone 3's questions: a share's password, a server's
+//! question, Connect to Server, and Open with Other Application.
 
-use iced::widget::{button, checkbox, column, container, mouse_area, progress_bar, row, space, stack, text, text_input};
+use iced::widget::{button, checkbox, column, container, mouse_area, pick_list, progress_bar, radio, row, scrollable, space, stack, text, text_input};
 use iced::{Alignment, Element, Length};
 
-use crate::actions::{Action, Confirm};
+use crate::actions::{Action, Confirm, PermEdit, Tab};
+use crate::net::{Field, Net, Service};
+use crate::perms::{self, Access, Class};
 use crate::folder;
 use crate::ops::Answer;
 use crate::{Files, Message, menus, style};
@@ -24,7 +28,7 @@ fn menu_list(items: Vec<menus::Item>) -> Element<'static, Message> {
         let msg = if it.enabled { it.message } else { Message::Act(Action::CloseContext) };
         list = list.push(button(line).width(Length::Fill).padding([6, 10]).style(style::menu_item(it.enabled)).on_press(Message::Pick(Box::new(msg))));
     }
-    container(list).width(260).padding(6).style(style::menu).into()
+    container(list).width(300).padding(6).style(style::menu).into()
 }
 
 /// The right-click menu, where the pointer was, kept inside the window.
@@ -32,7 +36,7 @@ pub fn context_menu(s: &Files) -> Option<Element<'_, Message>> {
     let (item, at) = s.context?;
     let items = menus::context(s, item.is_some());
     let height = items.len() as f32 * 31.0 + items.iter().filter(|i| i.rule_before).count() as f32 * 9.0 + 12.0;
-    let x = at.x.min(s.width - 270.0).max(0.0);
+    let x = at.x.min(s.width - 310.0).max(0.0);
     let y = at.y.min(s.height - height - 8.0).max(0.0);
     let closer = mouse_area(space().width(Length::Fill).height(Length::Fill))
         .on_press(Message::Act(Action::CloseContext))
@@ -140,28 +144,283 @@ pub fn properties(s: &Files) -> Option<Element<'_, Message>> {
     } else {
         meta.as_ref().map(|m| format!("{} ({} bytes)", folder::size_text(m.len()), m.len())).unwrap_or_default()
     };
-    let fact = |label: &'static str, value: String| row![text(label).size(13).style(style::muted).width(120), text(value).size(13)].spacing(10);
     let icon = if is_dir { s.icons.folder(64.0) } else { s.icons.view(&s.mime.icon_names(&mime), 64.0) };
     let name = p.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into());
-    let tabs = row![
-        container(text("Basic").size(13)).padding([5, 12]).style(style::tab(true)),
-        container(text("Permissions").size(13).style(style::muted)).padding([5, 12]).style(style::tab(false)),
-        container(text("Open With").size(13).style(style::muted)).padding([5, 12]).style(style::tab(false)),
-        text("Permissions and Open With come with milestone 3.").size(11).style(style::muted),
-    ]
-    .spacing(6)
-    .align_y(Alignment::Center);
+    let tab = |label: &'static str, t: Tab| -> Element<'_, Message> {
+        let words = if p.tab == t { text(label).size(13) } else { text(label).size(13).style(style::muted) };
+        mouse_area(container(words).padding([5, 12]).style(style::tab(p.tab == t))).on_press(Message::Act(Action::PropertiesTab(t))).into()
+    };
+    let tabs = row![tab("Basic", Tab::Basic), tab("Permissions", Tab::Permissions), tab("Open With", Tab::OpenWith)].spacing(6).align_y(Alignment::Center);
+    let page: Element<'_, Message> = match p.tab {
+        Tab::Basic => column![
+            fact("Type", s.mime.describe(&mime)),
+            fact(if is_dir { "Contents" } else { "Size" }, size),
+            fact("Location", p.path.parent().map(|d| d.display().to_string()).unwrap_or_default()),
+            fact("Volume", crate::actions::mount_point(&p.path)),
+            fact("Modified", folder::date_text(meta.as_ref().and_then(|m| m.modified().ok()))),
+            fact("Accessed", folder::date_text(meta.as_ref().and_then(|m| m.accessed().ok()))),
+            fact("Free space", folder::free_space(&p.path).map(folder::size_text).unwrap_or_default()),
+        ]
+        .spacing(12)
+        .into(),
+        Tab::Permissions => permissions_page(p),
+        Tab::OpenWith => open_with_page(s, &p.path, &mime, is_dir),
+    };
     let body = column![
         tabs,
         row![icon, text(name).size(18)].spacing(14).align_y(Alignment::Center),
-        fact("Type", s.mime.describe(&mime)),
-        fact(if is_dir { "Contents" } else { "Size" }, size),
-        fact("Location", p.path.parent().map(|d| d.display().to_string()).unwrap_or_default()),
-        fact("Volume", crate::actions::mount_point(&p.path)),
-        fact("Modified", folder::date_text(meta.as_ref().and_then(|m| m.modified().ok()))),
-        fact("Accessed", folder::date_text(meta.as_ref().and_then(|m| m.accessed().ok()))),
-        fact("Free space", folder::free_space(&p.path).map(folder::size_text).unwrap_or_default()),
+        page,
         row![space().width(Length::Fill), primary("Close", Message::Act(Action::CloseProperties))],
+    ]
+    .spacing(12);
+    Some(modal(body.into(), 560.0))
+}
+
+fn fact<'a>(label: &'a str, value: String) -> iced::widget::Row<'a, Message> {
+    row![text(label).size(13).style(style::muted).width(120), text(value).size(13)].spacing(10).align_y(Alignment::Center)
+}
+
+/// A level as a choice when it can be changed, as words when it can't.
+fn level<'a>(folder: bool, now: Option<Access>, enabled: bool, on: impl Fn(Access) -> Message + 'a) -> Element<'a, Message> {
+    let shown = now.map(|a| a.to_string()).unwrap_or_else(|| "Special".into());
+    if !enabled {
+        return text(shown).size(13).into();
+    }
+    let options: &'static [Access] = if folder { &Access::FOLDER } else { &Access::FILE };
+    pick_list(options, now, on).placeholder("Special").text_size(13).padding([4, 8]).width(230).into()
+}
+
+fn permissions_page(p: &crate::actions::Properties) -> Element<'_, Message> {
+    let Some(f) = perms::facts(&p.path) else {
+        return text("This item\u{2019}s permissions can\u{2019}t be read.").size(13).style(style::muted).into();
+    };
+    let mine = f.mine;
+    let access = |c: Class| -> Element<'_, Message> {
+        let now = Access::of(perms::class_bits(f.mode, c), f.folder);
+        let label = if f.folder { "Folder access" } else { "Access" };
+        let mut lines = column![row![text(label).size(13).style(style::muted).width(120), level(f.folder, now, mine, move |a| Message::Act(Action::Perm(PermEdit::Access(c, a))))].spacing(10).align_y(Alignment::Center)].spacing(6);
+        if f.folder {
+            let files = p.file_access[c.index()];
+            lines = lines.push(
+                row![text("File access").size(13).style(style::muted).width(120), level(false, files, mine, move |a| Message::Act(Action::Perm(PermEdit::FileAccess(c, a))))]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+            );
+        }
+        lines.into()
+    };
+    let groups: Vec<perms::GroupChoice> = perms::my_groups().into_iter().map(|(g, n)| perms::GroupChoice(g, n)).collect();
+    let current = perms::GroupChoice(f.gid, f.group.clone());
+    let group: Element<'_, Message> = if mine && groups.len() > 1 {
+        pick_list(groups, Some(current), |g: perms::GroupChoice| Message::Act(Action::Perm(PermEdit::Group(g.0)))).text_size(13).padding([4, 8]).width(230).into()
+    } else {
+        text(f.group.clone()).size(13).into()
+    };
+    let mut page = column![
+        fact("Owner", f.owner.clone()),
+        access(Class::Owner),
+        row![text("Group").size(13).style(style::muted).width(120), group].spacing(10).align_y(Alignment::Center),
+        access(Class::Group),
+        text("Others").size(13).style(style::heading),
+        access(Class::Others),
+    ]
+    .spacing(8);
+    if !f.folder {
+        let exec = checkbox(perms::executable(f.mode)).label("Allow executing file as program").size(16).text_size(13);
+        page = page.push(if mine { exec.on_toggle(|on| Message::Act(Action::Perm(PermEdit::Exec(on)))) } else { exec });
+    }
+    if f.folder {
+        let apply = button(text("Apply Permissions to Enclosed Files").size(13)).padding([5, 12]).style(style::crumb(false));
+        page = page.push(if mine { apply.on_press(Message::Act(Action::Perm(PermEdit::ApplyEnclosed))) } else { apply });
+    }
+    page = page.push(fact("Last changed", folder::date_text(f.changed)));
+    if !mine {
+        page = page.push(text("You are not the owner, so you can\u{2019}t change these permissions. Only an administrator can change an item\u{2019}s owner.").size(12).style(style::muted));
+    } else {
+        page = page.push(text("Changes are made at once; Ctrl+Z undoes them. Only an administrator can change an item\u{2019}s owner.").size(12).style(style::muted));
+    }
+    page.into()
+}
+
+fn open_with_page<'a>(s: &'a Files, path: &std::path::Path, mime: &str, is_dir: bool) -> Element<'a, Message> {
+    if is_dir {
+        return text("Folders open in Strider.").size(13).style(style::muted).into();
+    }
+    let apps = s.apps.for_type(mime);
+    let what = s.mime.describe(mime);
+    let mut list = column![text(format!("Open \u{201c}{}\u{201d} and other \u{201c}{what}\u{201d} files with:", path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default())).size(13)].spacing(6);
+    let default = apps.default.as_ref().map(|a| a.id.clone());
+    let all: Vec<crate::apps::App> = apps.default.iter().cloned().chain(apps.others.iter().cloned()).collect();
+    if all.is_empty() {
+        list = list.push(text("No app says it opens this kind of file.").size(13).style(style::muted));
+    }
+    let chosen = all.iter().position(|a| Some(&a.id) == default.as_ref());
+    for (i, app) in all.iter().enumerate().take(8) {
+        let id = app.id.clone();
+        list = list.push(
+            row![radio("", i, chosen, move |_| Message::Act(Action::SetDefaultApp(id.clone()))).size(15), s.icons.view(&app.icon, 20.0), text(app.name.clone()).size(13)]
+                .spacing(8)
+                .align_y(Alignment::Center),
+        );
+    }
+    list = list.push(button(text("Open with Other Application\u{2026}").size(13)).padding([5, 12]).style(style::crumb(false)).on_press(Message::Act(Action::OpenWithOther)));
+    list.into()
+}
+
+/// A share asks for a password.
+pub fn password(s: &Files) -> Option<Element<'_, Message>> {
+    let p = s.password.as_ref()?;
+    let field = |label: &'static str, value: &str, f: fn(String) -> Message| {
+        row![text(label).size(13).width(100), text_input("", value).on_input(f).style(style::location_input).padding([5, 8]).size(14)].spacing(10).align_y(Alignment::Center)
+    };
+    let mut body = column![text(format!("Connect to {}", p.ask.server)).size(18), text(p.ask.message.clone()).size(13).style(style::muted)].spacing(12);
+    if p.ask.anonymous_ok {
+        body = body.push(
+            column![
+                radio("Connect anonymously", true, Some(p.anonymous), |v| Message::Net(Net::PasswordAnonymous(v))).size(15).text_size(13),
+                radio("Connect as user:", false, Some(p.anonymous), |v| Message::Net(Net::PasswordAnonymous(v))).size(15).text_size(13),
+            ]
+            .spacing(6),
+        );
+    }
+    if !p.anonymous {
+        if p.ask.need_user {
+            body = body.push(field("Username", &p.user, |v| Message::Net(Net::PasswordUser(v))));
+        }
+        if p.ask.need_domain {
+            body = body.push(field("Domain", &p.domain, |v| Message::Net(Net::PasswordDomain(v))));
+        }
+        body = body.push(
+            row![
+                text("Password").size(13).width(100),
+                text_input("", &p.password)
+                    .id(crate::net::PASSWORD_ID)
+                    .secure(true)
+                    .on_input(|v| Message::Net(Net::PasswordText(v)))
+                    .on_submit(Message::Net(Net::PasswordAnswer(true)))
+                    .style(style::location_input)
+                    .padding([5, 8])
+                    .size(14),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        );
+        let session = crate::gvfs::passwords::available();
+        let until_logout: Element<'_, Message> = if session {
+            radio("Remember password until you log out", true, Some(p.remember), |v| Message::Net(Net::PasswordRemember(v))).size(15).text_size(13).into()
+        } else {
+            text("\u{25cb}  Remember password until you log out (this session has no private runtime folder)").size(13).style(style::muted).into()
+        };
+        body = body.push(
+            column![
+                radio("Forget password immediately", false, Some(p.remember), |v| Message::Net(Net::PasswordRemember(v))).size(15).text_size(13),
+                until_logout,
+                text("\u{25cb}  Remember forever \u{2014} needs the login keyring, which isn\u{2019}t built yet").size(13).style(style::muted),
+            ]
+            .spacing(6),
+        );
+    }
+    body = body.push(row![space().width(Length::Fill), secondary("Cancel", Message::Net(Net::PasswordAnswer(false))), primary("Connect", Message::Net(Net::PasswordAnswer(true)))].spacing(10));
+    Some(modal(body.into(), 500.0))
+}
+
+/// A mount's question: a server's unknown key, a drive in use.
+pub fn question(s: &Files) -> Option<Element<'_, Message>> {
+    let q = s.question.as_ref()?;
+    let (title, rest) = q.message.split_once('\n').unwrap_or((q.message.as_str(), ""));
+    let mut buttons = row![space().width(Length::Fill)].spacing(10);
+    for (i, choice) in q.choices.iter().enumerate() {
+        let msg = Message::Net(Net::Choose(Some(i as i32)));
+        buttons = buttons.push(if i == 0 { primary(choice, msg) } else { secondary(choice, msg) });
+    }
+    if q.choices.is_empty() {
+        buttons = buttons.push(primary("Close", Message::Net(Net::Choose(None))));
+    }
+    let body = column![text(title.to_string()).size(18), text(rest.trim().to_string()).size(13).style(style::muted), buttons].spacing(14);
+    Some(modal(body.into(), 520.0))
+}
+
+/// Old Nautilus's "Connect to Server".
+pub fn connect(s: &Files) -> Option<Element<'_, Message>> {
+    let f = s.connect.as_ref()?;
+    let field = |label: &'static str, value: &str, which: Field| {
+        row![
+            text(label).size(13).width(110),
+            text_input("", value).on_input(move |v| Message::Net(Net::ConnectField(which, v))).on_submit(Message::Net(Net::ConnectSubmit)).style(style::location_input).padding([5, 8]).size(14),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+    };
+    let mut body = column![
+        text("Connect to Server").size(18),
+        row![text("Service type").size(13).width(110), pick_list(Service::ALL, Some(f.service), |v| Message::Net(Net::ConnectService(v))).text_size(13).padding([4, 8])]
+            .spacing(10)
+            .align_y(Alignment::Center),
+    ]
+    .spacing(10);
+    if f.service == Service::Custom {
+        body = body.push(field("Location", &f.location, Field::Location));
+    } else {
+        body = body.push(
+            row![
+                text("Server").size(13).width(110),
+                text_input("nas.local", &f.server)
+                    .id(crate::net::CONNECT_SERVER_ID)
+                    .on_input(|v| Message::Net(Net::ConnectField(Field::Server, v)))
+                    .on_submit(Message::Net(Net::ConnectSubmit))
+                    .style(style::location_input)
+                    .padding([5, 8])
+                    .size(14),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        );
+        body = body.push(text("Optional information").size(13).style(style::heading));
+        body = body.push(field("Port", &f.port, Field::Port));
+        if f.service == Service::Windows {
+            body = body.push(field("Share", &f.share, Field::Share));
+        }
+        body = body.push(field("Folder", &f.folder, Field::Folder));
+        if f.service.asks_user() {
+            body = body.push(field("User name", &f.user, Field::User));
+        }
+        if f.service == Service::Windows {
+            body = body.push(field("Domain name", &f.domain, Field::Domain));
+        }
+    }
+    if let Some(why) = &f.error {
+        body = body.push(text(why.clone()).size(13).style(style::muted));
+    }
+    body = body.push(row![space().width(Length::Fill), secondary("Cancel", Message::Net(Net::ConnectCancel)), primary("Connect", Message::Net(Net::ConnectSubmit))].spacing(10));
+    Some(modal(body.into(), 520.0))
+}
+
+/// "Open with Other Application": every app, a filter, and "remember".
+pub fn open_with(s: &Files) -> Option<Element<'_, Message>> {
+    let c = s.open_with.as_ref()?;
+    let what = s.mime.describe(&c.mime);
+    let name = match c.paths.as_slice() {
+        [one] => format!("\u{201c}{}\u{201d}", one.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()),
+        many => format!("{} items", many.len()),
+    };
+    let mut list = column![].spacing(1);
+    for app in c.shown() {
+        let chosen = c.chosen.as_deref() == Some(app.id.as_str());
+        let line = container(row![s.icons.view(&app.icon, 22.0), text(app.name.clone()).size(13)].spacing(10).align_y(Alignment::Center))
+            .padding([5, 10])
+            .width(Length::Fill)
+            .style(style::item(chosen));
+        list = list.push(mouse_area(line).on_press(Message::Act(Action::OpenWithPick(app.id.clone()))).on_double_click(Message::Act(Action::OpenWithChosen)));
+    }
+    let open = button(text("Open").size(14)).padding([7, 16]).style(style::crumb(true));
+    let open = if c.chosen.is_some() { open.on_press(Message::Act(Action::OpenWithChosen)) } else { open };
+    let body = column![
+        text("Open with Other Application").size(18),
+        text(format!("Choose an app to open {name}")).size(13).style(style::muted),
+        text_input("Type to find an app", &c.filter).id(crate::actions::OPEN_WITH_ID).on_input(|v| Message::Act(Action::OpenWithFilter(v))).style(style::location_input).padding([5, 8]).size(14),
+        container(scrollable(list)).height(300).style(style::view_area),
+        checkbox(c.remember).label(format!("Remember this application for \u{201c}{what}\u{201d} files")).on_toggle(|v| Message::Act(Action::OpenWithRemember(v))).size(16).text_size(13),
+        row![space().width(Length::Fill), secondary("Cancel", Message::Act(Action::OpenWithCancel)), open].spacing(10),
     ]
     .spacing(12);
     Some(modal(body.into(), 520.0))

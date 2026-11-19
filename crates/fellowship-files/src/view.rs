@@ -10,6 +10,7 @@ use crate::folder::{self, Entry, SortKey};
 use crate::prefs::{ViewKind, ZOOMS};
 use crate::actions::{Action, RENAME_ID};
 use crate::dnd::Dnd;
+use crate::net::Net;
 use crate::{Files, LOCATION_ID, MenuId, Message, VIEW_ID, dialogs, icons, menus, places, style};
 
 const MENU_BAR_HEIGHT: f32 = 32.0;
@@ -70,6 +71,12 @@ fn rows_in_sight(s: &Files, rows: usize, top: f32, step: f32) -> std::ops::Range
 
 /// A folder as a window title or crumb: "chris", "File System", "Trash".
 pub fn folder_name(dir: &Path) -> String {
+    if places::is_uri(dir) {
+        return places::uri_label(&dir.to_string_lossy());
+    }
+    if places::gvfs_root(dir).as_deref() == Some(dir) {
+        return places::gvfs_label(&dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+    }
     if dir == Path::new("/") {
         return "File System".into();
     }
@@ -97,6 +104,9 @@ fn picture_or_icon<'a>(s: &Files, e: &Entry, size: f32) -> Element<'a, Message> 
 /// An item's icon: the one Fellowship folder for every folder, the icon
 /// theme's for files.
 fn entry_icon<'a>(s: &Files, e: &Entry, size: f32) -> Element<'a, Message> {
+    if !e.icon.is_empty() {
+        return s.icons.view(&e.icon, size);
+    }
     if e.is_dir {
         s.icons.folder(size)
     } else {
@@ -131,7 +141,7 @@ fn tool<'a>(icon: &str, label: &'a str, on_press: Option<Message>, looks_enabled
 
 fn toolbar(s: &Files) -> Element<'_, Message> {
     let sep = || container(space()).width(1).height(36).style(style::rule);
-    let has_parent = s.dir.parent().is_some();
+    let has_parent = places::parent(&s.dir).is_some();
     let bar = row![
         tool("back", "Back", (!s.back.is_empty()).then_some(Message::Back), !s.back.is_empty()),
         tool("forward", "Forward", (!s.forward.is_empty()).then_some(Message::Forward), !s.forward.is_empty()),
@@ -140,7 +150,7 @@ fn toolbar(s: &Files) -> Element<'_, Message> {
         tool("reload", "Reload", Some(Message::Reload), true),
         sep(),
         tool("home", "Home", Some(Message::Home), true),
-        tool("computer", "Computer", Some(Message::Waiting("Computer (your drives) comes with milestone 3.")), false),
+        tool("computer", "Computer", Some(Message::Go(places::COMPUTER.into())), true),
         sep(),
         tool("search", "Search", Some(Message::Waiting("Search comes with milestone 4.")), false),
     ]
@@ -151,8 +161,21 @@ fn toolbar(s: &Files) -> Element<'_, Message> {
 
 /// The folders from home (or the root) down to the one shown.
 fn crumbs(dir: &Path) -> Vec<PathBuf> {
+    if places::is_uri(dir) {
+        // A share's server, then the share: smb://nas.local/ › media.
+        let mut chain = vec![dir.to_path_buf()];
+        while let Some(up) = places::parent(chain.last().unwrap()) {
+            chain.push(up);
+        }
+        chain.reverse();
+        return chain;
+    }
     let home = places::home();
-    let stop = if dir.starts_with(&home) { home } else { PathBuf::from("/") };
+    let stop = match places::gvfs_root(dir) {
+        Some(root) => root,
+        None if dir.starts_with(&home) => home,
+        None => PathBuf::from("/"),
+    };
     let mut chain = vec![];
     let mut at = Some(dir);
     while let Some(d) = at {
@@ -218,8 +241,8 @@ fn location_bar(s: &Files) -> Element<'_, Message> {
     container(row![toggle, place, zoom, views].spacing(10).align_y(Alignment::Center)).padding([6, 10]).width(Length::Fill).style(style::chrome).into()
 }
 
-fn side_pane(s: &Files) -> Element<'_, Message> {
-    let item = |p: &places::Place| -> Element<'_, Message> {
+fn side_pane<'a>(s: &'a Files) -> Element<'a, Message> {
+    let item = |p: &'a places::Place| -> Element<'a, Message> {
         let selected = p.path.as_deref() == Some(s.dir.as_path());
         let msg = match (&p.path, p.waiting) {
             (Some(path), None) => Message::Go(path.clone()),
@@ -227,8 +250,8 @@ fn side_pane(s: &Files) -> Element<'_, Message> {
             _ => Message::Waiting("Not available."),
         };
         let label = if p.waiting.is_some() { text(p.label.clone()).size(14).style(style::muted) } else { text(p.label.clone()).size(14) };
-        let icon = if p.icon == "user-trash" {
-            s.icons.view(&[p.icon.to_string(), "folder".into()], 18.0)
+        let icon = if p.icon == "user-trash" || p.icon == "network-workgroup" {
+            s.icons.view(&[p.icon.to_string(), "folder-remote".into(), "folder".into()], 18.0)
         } else {
             s.icons.folder(18.0)
         };
@@ -250,6 +273,53 @@ fn side_pane(s: &Files) -> Element<'_, Message> {
     for p in &s.places.0 {
         list = list.push(item(p));
     }
+    // Drives, as old Nautilus listed them under the places, with Eject.
+    let device = |d: &'a crate::gvfs::Device| -> Element<'a, Message> {
+        let selected = d.root.as_deref().is_some_and(|r| s.dir.starts_with(r));
+        let label = if d.mounted { text(d.name.clone()).size(14) } else { text(d.name.clone()).size(14).style(style::muted) };
+        let open = button(row![s.icons.view(&d.icon, 18.0), label].spacing(10).align_y(Alignment::Center))
+            .width(Length::Fill)
+            .padding([5, 10])
+            .style(style::place(selected))
+            .on_press(Message::Net(Net::OpenDevice(d.key.clone())));
+        let open: Element<'a, Message> = match &d.root {
+            Some(root) => mouse_area(open).on_enter(Message::Dnd(Dnd::OverPlace(root.clone()))).on_exit(Message::Dnd(Dnd::LeftPlace(root.clone()))).into(),
+            None => open.into(),
+        };
+        let mut line = row![open].align_y(Alignment::Center);
+        if d.can_eject || d.can_unmount {
+            let verb = if d.network { "Disconnect" } else { "Eject" };
+            line = line.push(
+                iced::widget::tooltip(
+                    button(text("\u{23cf}").size(14)).padding([3, 7]).style(style::bar_button(false)).on_press(Message::Net(Net::Eject(d.key.clone()))),
+                    container(text(format!("{verb} \u{201c}{}\u{201d}", d.name)).size(12)).padding([3, 8]).style(style::menu),
+                    iced::widget::tooltip::Position::Bottom,
+                ),
+            );
+        }
+        line.into()
+    };
+    let section = |title: &'static str| container(text(title).size(13).style(style::heading)).padding(iced::Padding { top: 10.0, ..Default::default() });
+    list = list.push(section("Devices"));
+    let mut drives = 0;
+    for d in s.drives() {
+        list = list.push(device(d));
+        drives += 1;
+    }
+    if drives == 0 {
+        list = list.push(container(text("No drives plugged in").size(12).style(style::muted)).padding([2, 12]));
+    }
+    list = list.push(section("Network"));
+    for d in s.shares() {
+        list = list.push(device(d));
+    }
+    list = list.push(
+        button(row![s.icons.view(&["network-server".into(), "folder-remote".into()], 18.0), text("Connect to Server\u{2026}").size(14)].spacing(10).align_y(Alignment::Center))
+            .width(Length::Fill)
+            .padding([5, 10])
+            .style(style::place(false))
+            .on_press(Message::Net(Net::ConnectOpen)),
+    );
     if !s.places.1.is_empty() {
         list = list.push(container(container(space()).height(1).width(Length::Fill).style(style::rule)).padding([6, 4]));
         for p in &s.places.1 {
@@ -290,6 +360,7 @@ fn item_count(n: folder::Count) -> String {
         folder::Count::Items(1) => "1 item".into(),
         folder::Count::Items(n) => format!("{n} items"),
         folder::Count::Unreadable => "unreadable".into(),
+        folder::Count::Place => String::new(),
     }
 }
 
@@ -379,7 +450,7 @@ fn list_view(s: &Files) -> Element<'_, Message> {
             .align_y(Alignment::Center)
             .width(Length::Fill),
             text(size_text).size(13).width(110),
-            text(s.mime.describe(&e.mime)).size(13).width(210),
+            text(if e.note.is_empty() { s.mime.describe(&e.mime) } else { e.note.clone() }).size(13).width(210),
             text(folder::date_text(e.modified)).size(13).width(220),
         ]
         .spacing(0)
@@ -425,6 +496,10 @@ fn content(s: &Files) -> Element<'_, Message> {
         .height(Length::Fill)
         .on_scroll(|v| Message::Scrolled(v.absolute_offset().y, v.bounds().height));
     let mut area = column![];
+    if let Some(note) = &s.remote_note {
+        // Why this place isn't an ordinary folder, or why part of it is missing.
+        area = area.push(container(text(note.clone()).size(13)).padding([6, 14]).width(Length::Fill).style(style::chrome));
+    }
     if s.in_trash() {
         // Old Nautilus's bar across the top of the Trash.
         let empty = button(text("Empty Trash").size(13)).padding([4, 12]).style(style::crumb(false));
@@ -457,7 +532,8 @@ fn status_text(s: &Files) -> String {
                 None => items,
             }
         }
-        [one] if one.is_dir && one.items == folder::Count::Pending => format!("\u{201c}{}\u{201d} selected", one.name),
+        [one] if !one.note.is_empty() => format!("\u{201c}{}\u{201d} selected ({})", one.name, one.note),
+        [one] if one.is_dir && matches!(one.items, folder::Count::Pending | folder::Count::Place) => format!("\u{201c}{}\u{201d} selected", one.name),
         [one] if one.is_dir => format!("\u{201c}{}\u{201d} selected (containing {})", one.name, item_count(one.items)),
         [one] => format!("\u{201c}{}\u{201d} selected ({})", one.name, folder::size_text(one.size)),
         many => {
@@ -518,7 +594,22 @@ fn page(s: &Files) -> Element<'_, Message> {
         let closer = column![space().height(MENU_BAR_HEIGHT), mouse_area(space().width(Length::Fill).height(Length::Fill)).on_press(Message::Menu(None))];
         layers = layers.push(closer).push(dropdown(s, id));
     }
-    for overlay in [dialogs::progress(s), dialogs::drag_label(s), dialogs::drop_menu(s), dialogs::context_menu(s), dialogs::properties(s), dialogs::confirm(s), dialogs::conflict(s)].into_iter().flatten() {
+    for overlay in [
+        dialogs::progress(s),
+        dialogs::drag_label(s),
+        dialogs::drop_menu(s),
+        dialogs::context_menu(s),
+        dialogs::properties(s),
+        dialogs::confirm(s),
+        dialogs::conflict(s),
+        dialogs::connect(s),
+        dialogs::open_with(s),
+        dialogs::question(s),
+        dialogs::password(s),
+    ]
+    .into_iter()
+    .flatten()
+    {
         layers = layers.push(overlay);
     }
     layers.into()

@@ -1,16 +1,17 @@
-//! What Strider does to files (milestone 2): new folders, renaming in place,
-//! copy, cut and paste, the Trash, deleting for good, undo and redo,
-//! right-click menus and Properties. The heavy work runs in `ops`; this is
-//! the window's side of it.
+//! What Strider does to files: new folders, renaming in place, copy, cut and
+//! paste, the Trash, deleting for good, undo and redo, right-click menus and
+//! Properties (milestone 2); Open With and permissions (milestone 3). The
+//! heavy work runs in `ops`; this is the window's side of it.
 
 use std::path::{Path, PathBuf};
 
 use iced::Task;
 
 use crate::ops::{self, Answer, Job, Record};
-use crate::{Files, Message, folder, places, trash};
+use crate::{Files, Message, apps, folder, perms, places, trash};
 
 pub const RENAME_ID: &str = "rename";
+pub const OPEN_WITH_ID: &str = "open-with";
 const CLIPBOARD_HEAD: &str = "x-special/nautilus-clipboard";
 const UNDO_LIMIT: usize = 50;
 
@@ -44,6 +45,36 @@ pub enum Action {
     Properties,
     PropertiesTotal(PathBuf, u64, u64),
     CloseProperties,
+    PropertiesTab(Tab),
+    Perm(PermEdit),
+    /// Open the selected files in an app, by its desktop id.
+    OpenWith(String),
+    OpenWithOther,
+    OpenWithFilter(String),
+    OpenWithPick(String),
+    OpenWithRemember(bool),
+    OpenWithChosen,
+    OpenWithCancel,
+    /// From Properties' Open With tab: this app opens the type from now on.
+    SetDefaultApp(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tab {
+    #[default]
+    Basic,
+    Permissions,
+    OpenWith,
+}
+
+#[derive(Debug, Clone)]
+pub enum PermEdit {
+    Access(perms::Class, perms::Access),
+    Group(u32),
+    Exec(bool),
+    /// For "Apply Permissions to Enclosed Files": what files inside get.
+    FileAccess(perms::Class, perms::Access),
+    ApplyEnclosed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,7 +100,14 @@ pub struct Properties {
     pub path: PathBuf,
     /// For a folder: items and bytes inside, counted in the background.
     pub total: Option<(u64, u64)>,
+    pub tab: Tab,
+    /// A folder's "File access" levels, passed on to the files inside by
+    /// "Apply Permissions to Enclosed Files".
+    pub file_access: [Option<perms::Access>; 3],
 }
+
+/// What can't be done in a place that isn't a folder on disk.
+const NOT_HERE: &str = "This lists places, not files: open one to work with what\u{2019}s inside.";
 
 /// How a file list travels on the clipboard: Nautilus's own text form, so
 /// Strider windows (each its own program) and Nautilus understand each other.
@@ -156,6 +194,15 @@ impl Files {
     }
 
     pub fn act(&mut self, action: Action) -> Task<Message> {
+        let changes_files = matches!(
+            action,
+            Action::NewFolder | Action::StartRename | Action::Copy | Action::Cut | Action::Paste | Action::Trash | Action::Delete | Action::Restore | Action::Properties
+        );
+        if changes_files && self.is_remote() {
+            let why = self.remote_note.clone().unwrap_or_else(|| NOT_HERE.to_string());
+            self.notice(why);
+            return Task::none();
+        }
         match action {
             Action::NewFolder => match ops::new_folder(&self.dir) {
                 Ok((path, record)) => {
@@ -355,7 +402,11 @@ impl Files {
             }
             Action::Properties => {
                 let path = self.selected_paths().first().cloned().unwrap_or_else(|| self.dir.clone());
-                self.properties = Some(Properties { path: path.clone(), total: None });
+                let file_access = match perms::facts(&path) {
+                    Some(f) if f.folder => perms::Class::ALL.map(|c| perms::Access::of(perms::class_bits(f.mode, c) & 6, false)),
+                    _ => [None; 3],
+                };
+                self.properties = Some(Properties { path: path.clone(), total: None, tab: Tab::Basic, file_access });
                 if path.is_dir() {
                     let (tx, rx) = iced::futures::channel::oneshot::channel();
                     let p = path.clone();
@@ -394,7 +445,118 @@ impl Files {
                 self.properties = None;
                 Task::none()
             }
+            Action::PropertiesTab(tab) => {
+                if let Some(p) = &mut self.properties {
+                    p.tab = tab;
+                }
+                Task::none()
+            }
+            Action::Perm(edit) => self.perm(edit),
+            Action::OpenWith(app) => {
+                let uris: Vec<String> = self.selected_paths().iter().map(|p| apps::uri(p)).collect();
+                if !uris.is_empty() {
+                    self.notice(format!("Opening {}\u{2026}", if uris.len() == 1 { "it".to_string() } else { format!("{} items", uris.len()) }));
+                    self.gio.send(crate::gvfs::Command::Launch { app, uris });
+                }
+                Task::none()
+            }
+            Action::OpenWithOther => {
+                let paths = self.selected_paths();
+                let Some(first) = paths.first() else { return Task::none() };
+                let mime = self.visible.iter().find(|e| &e.path == first).map(|e| e.mime.clone()).unwrap_or_default();
+                self.open_with = Some(apps::Chooser { mime, paths, apps: apps::all(), filter: String::new(), chosen: None, remember: false });
+                iced::widget::operation::focus(OPEN_WITH_ID)
+            }
+            Action::OpenWithFilter(v) => {
+                if let Some(c) = &mut self.open_with {
+                    c.filter = v;
+                }
+                Task::none()
+            }
+            Action::OpenWithPick(id) => {
+                if let Some(c) = &mut self.open_with {
+                    c.chosen = Some(id);
+                }
+                Task::none()
+            }
+            Action::OpenWithRemember(on) => {
+                if let Some(c) = &mut self.open_with {
+                    c.remember = on;
+                }
+                Task::none()
+            }
+            Action::OpenWithChosen => {
+                let Some(c) = self.open_with.take() else { return Task::none() };
+                let Some(app) = c.chosen else { return Task::none() };
+                if c.remember {
+                    if let Err(e) = apps::set_default(&app, &c.mime) {
+                        self.notice(e);
+                    }
+                    self.apps.clear();
+                }
+                let uris = c.paths.iter().map(|p| apps::uri(p)).collect();
+                self.gio.send(crate::gvfs::Command::Launch { app, uris });
+                Task::none()
+            }
+            Action::OpenWithCancel => {
+                self.open_with = None;
+                Task::none()
+            }
+            Action::SetDefaultApp(app) => {
+                let Some(p) = &self.properties else { return Task::none() };
+                let mime = self.mime_of(&p.path.clone());
+                match apps::set_default(&app, &mime) {
+                    Ok(()) => self.apps.clear(),
+                    Err(e) => self.notice(e),
+                }
+                Task::none()
+            }
         }
+    }
+
+    /// An item's type, as the view knows it.
+    pub fn mime_of(&self, path: &Path) -> String {
+        if path.is_dir() {
+            return crate::mime::DIRECTORY.to_string();
+        }
+        let exec = perms::facts(path).is_some_and(|f| perms::executable(f.mode));
+        self.mime.guess(&path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), exec)
+    }
+
+    /// A change on the Permissions tab: made at once, as in old Nautilus,
+    /// and undoable.
+    fn perm(&mut self, edit: PermEdit) -> Task<Message> {
+        let Some(p) = &mut self.properties else { return Task::none() };
+        let path = p.path.clone();
+        let Some(f) = perms::facts(&path) else { return Task::none() };
+        if !f.mine {
+            self.notice("Only the owner can change these permissions.");
+            return Task::none();
+        }
+        let before = (f.mode, f.gid);
+        let after = match edit {
+            PermEdit::Access(class, level) => (perms::with_access(f.mode, class, level, f.folder), f.gid),
+            PermEdit::Group(gid) => (f.mode, gid),
+            PermEdit::Exec(on) => (perms::with_exec(f.mode, on), f.gid),
+            PermEdit::FileAccess(class, level) => {
+                p.file_access[class.index()] = Some(level);
+                return Task::none();
+            }
+            PermEdit::ApplyEnclosed => {
+                let folders = perms::Class::ALL.map(|c| perms::Access::of(perms::class_bits(f.mode, c), true));
+                let files = p.file_access;
+                let job = Job::Enclosed { root: path, folders, files, gid: f.gid };
+                return self.run_job(job, Direction::Do);
+            }
+        };
+        if after == before {
+            return Task::none();
+        }
+        match perms::apply(&path, after.0, after.1) {
+            Ok(()) => self.remember(Record::Permissions(vec![perms::Change { path, before, after }]), Direction::Do),
+            Err(e) => self.notice(e),
+        }
+        Task::none()
     }
 
     fn op_event(&mut self, event: ops::Event) -> Task<Message> {
