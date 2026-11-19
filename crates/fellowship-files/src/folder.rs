@@ -17,8 +17,17 @@ pub struct Entry {
     pub size: u64,
     pub modified: Option<SystemTime>,
     pub mime: String,
-    /// For a folder: how many items it holds, if it could be read.
-    pub items: Option<usize>,
+    /// For a folder: how many items it holds. Counted in the background
+    /// after the folder is shown, so a folder of many folders opens at once.
+    pub items: Count,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Count {
+    /// Not counted yet.
+    Pending,
+    Items(usize),
+    Unreadable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
@@ -60,7 +69,7 @@ pub fn read(dir: &Path, db: &Database) -> Result<Vec<Entry>, String> {
             Err(_) => (false, 0, None, false),
         };
         let mime = if is_dir { mime::DIRECTORY.to_string() } else { db.guess(&name, exec) };
-        let items = if is_dir { std::fs::read_dir(&path).ok().map(|r| r.count()) } else { None };
+        let items = Count::Pending;
         out.push(Entry { hidden: name.starts_with('.') || name.ends_with('~'), name, path, is_dir, is_link: link, size, modified, mime, items });
     }
     Ok(out)
@@ -72,6 +81,59 @@ fn explain(dir: &Path, e: &std::io::Error) -> String {
         std::io::ErrorKind::NotFound => format!("{} doesn't exist.", dir.display()),
         _ => format!("{} couldn't be opened: {e}", dir.display()),
     }
+}
+
+/// One folder's item count, as the background counter finds it.
+pub fn count(dir: &Path) -> Count {
+    match std::fs::read_dir(dir) {
+        Ok(entries) => Count::Items(entries.count()),
+        Err(_) => Count::Unreadable,
+    }
+}
+
+/// A batch of counts from the background counter; `done` on the last.
+#[derive(Debug, Clone)]
+pub struct Counted {
+    pub generation: u64,
+    pub counts: Vec<(PathBuf, Count)>,
+    pub done: bool,
+}
+
+/// Count the items in each folder on a thread of its own, sending results
+/// back in small batches so the view fills in as they arrive. It stops as
+/// soon as `current` moves on from `generation` (another folder was opened).
+pub fn count_in_background(
+    dirs: Vec<PathBuf>,
+    generation: u64,
+    current: std::sync::Arc<std::sync::atomic::AtomicU64>,
+) -> iced::futures::channel::mpsc::UnboundedReceiver<Counted> {
+    use std::sync::atomic::Ordering;
+    let (tx, rx) = iced::futures::channel::mpsc::unbounded();
+    // Tests set this to make every count slow, standing in for a cold disk
+    // or a network share, to prove opening never waits for counting.
+    let delay = std::env::var("FELLOWSHIP_FILES_COUNT_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok());
+    std::thread::spawn(move || {
+        let mut batch = Vec::new();
+        let mut sent = std::time::Instant::now();
+        for dir in dirs {
+            if current.load(Ordering::Relaxed) != generation {
+                return;
+            }
+            if let Some(ms) = delay {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+            let n = count(&dir);
+            batch.push((dir, n));
+            if batch.len() >= 64 || sent.elapsed().as_millis() >= 50 {
+                if tx.unbounded_send(Counted { generation, counts: std::mem::take(&mut batch), done: false }).is_err() {
+                    return;
+                }
+                sent = std::time::Instant::now();
+            }
+        }
+        let _ = tx.unbounded_send(Counted { generation, counts: batch, done: true });
+    });
+    rx
 }
 
 /// Sort: folders first, then by the key, names in natural order.

@@ -159,16 +159,21 @@ Known limits:
   rows in sight (and one either side) and still know the folder's full
   height (2026-11-18). `tests/files.sh` opens a folder of 5,000 photos in
   about 0.3 s and jumps to the last with End.
-- Folder item counts are read when the folder opens, not in the background
-  as old Nautilus did.
+- Folder item counts are counted in the background (2026-11-18), as old
+  Nautilus did: the folder shows at once with "…" for each subfolder, and
+  the counts fill in as they arrive, those in view first. Opening another
+  folder stops the count. `tests/files.sh` holds each count back 2 ms
+  (`FELLOWSHIP_FILES_COUNT_DELAY_MS`, a test-only stand-in for a slow disk):
+  a folder of 2,000 folders shows within about 0.1 s while its counts take
+  4.3 s.
 
 ## Chris's answers (2026-11-18)
 
 - **Toolbar icons**: keep the matching gold line icons in
   `assets/icons/files/`.
 - **Folders**: one Fellowship folder design throughout (views, path bar,
-  Places), in `assets/icons/files/folder.svg`, coloured from the theme's
-  accent. Files keep the icon theme's type icons; Trash keeps its trash can.
+  Places), in `assets/icons/files/folder.svg`, **gold in every theme**,
+  like the tree on the dock. Files keep the icon theme's type icons; Trash keeps its trash can.
 - **Bookmarks**: Ctrl+D and the Bookmarks menu say "Bookmarks aren't
   available yet"; the GTK bookmarks file is read, never written.
 - **Thumbnails and tabs**: left for the next Files walkthrough.

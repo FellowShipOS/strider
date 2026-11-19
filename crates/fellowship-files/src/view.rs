@@ -233,11 +233,12 @@ fn fit(name: &str, per_line: usize, lines: usize) -> String {
     format!("{kept}…")
 }
 
-fn item_count(n: Option<usize>) -> String {
+fn item_count(n: folder::Count) -> String {
     match n {
-        Some(1) => "1 item".into(),
-        Some(n) => format!("{n} items"),
-        None => "unreadable".into(),
+        folder::Count::Pending => "\u{2026}".into(),
+        folder::Count::Items(1) => "1 item".into(),
+        folder::Count::Items(n) => format!("{n} items"),
+        folder::Count::Unreadable => "unreadable".into(),
     }
 }
 
@@ -366,6 +367,7 @@ fn status_text(s: &Files) -> String {
                 None => items,
             }
         }
+        [one] if one.is_dir && one.items == folder::Count::Pending => format!("\u{201c}{}\u{201d} selected", one.name),
         [one] if one.is_dir => format!("\u{201c}{}\u{201d} selected (containing {})", one.name, item_count(one.items)),
         [one] => format!("\u{201c}{}\u{201d} selected ({})", one.name, folder::size_text(one.size)),
         many => {

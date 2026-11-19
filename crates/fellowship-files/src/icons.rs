@@ -39,15 +39,15 @@ enum Handle {
 pub struct FileIcons {
     files: IconFiles,
     cache: RefCell<HashMap<String, Option<Handle>>>,
-    /// The Fellowship folder in the theme's colours, by accent.
-    folder: RefCell<Option<(String, svg::Handle)>>,
+    /// The Fellowship folder, drawn once.
+    folder: std::cell::OnceCell<svg::Handle>,
 }
 
 const FOLDER: &str = include_str!("../../../assets/icons/files/folder.svg");
 
 impl FileIcons {
     pub fn load() -> Self {
-        FileIcons { files: IconFiles::load(), cache: RefCell::new(HashMap::new()), folder: RefCell::new(None) }
+        FileIcons { files: IconFiles::load(), cache: RefCell::new(HashMap::new()), folder: std::cell::OnceCell::new() }
     }
 
     fn handle(&self, names: &[String]) -> Option<Handle> {
@@ -62,22 +62,10 @@ impl FileIcons {
         found
     }
 
-    /// The one Fellowship folder, drawn in the theme's accent: the front in
-    /// the accent, the back darker, the top edge lighter.
+    /// The one Fellowship folder, gold in every theme, like the tree on
+    /// the dock (Chris, 2026-11-18).
     pub fn folder<'a, M: 'a>(&self, size: f32) -> Element<'a, M> {
-        use fellowship_theme::Rgb;
-        let accent = crate::style::colours().accent;
-        let key = accent.hex();
-        let mut cached = self.folder.borrow_mut();
-        if cached.as_ref().is_none_or(|(k, _)| *k != key) {
-            let body = FOLDER
-                .replace("#E2C27A", &accent.mix(Rgb(255, 255, 255), 0.18).hex())
-                .replace("#C29A4C", &accent.mix(Rgb(0, 0, 0), 0.1).hex())
-                .replace("#9C7A36", &accent.mix(Rgb(0, 0, 0), 0.3).hex())
-                .replace("#F0D792", &accent.mix(Rgb(255, 255, 255), 0.45).hex());
-            *cached = Some((key, svg::Handle::from_memory(body.into_bytes())));
-        }
-        let handle = cached.as_ref().map(|(_, h)| h.clone()).unwrap();
+        let handle = self.folder.get_or_init(|| svg::Handle::from_memory(FOLDER.as_bytes())).clone();
         svg(handle).width(size).height(size).into()
     }
 

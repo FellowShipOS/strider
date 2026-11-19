@@ -18,7 +18,9 @@ mod view;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
-use folder::{Entry, SortKey};
+use folder::{Count, Entry, SortKey};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::{Size, Subscription, Task, Theme};
 use prefs::{FolderPrefs, Prefs, ViewKind, ZOOMS};
@@ -68,6 +70,7 @@ pub enum Message {
     Tick,
     Resized(Size),
     Scrolled(f32, f32),
+    Counted(folder::Counted),
     NewWindow,
     Close,
     About,
@@ -95,6 +98,9 @@ pub struct Files {
     /// Where the view is scrolled to, and how tall it is: only the rows in
     /// sight are drawn.
     pub scroll_y: f32,
+    /// Which folder visit the background counter is working for.
+    generation: Arc<AtomicU64>,
+    shown_at: Instant,
     pub viewport_h: f32,
     stamp: Option<SystemTime>,
     theme_id: String,
@@ -139,6 +145,8 @@ impl Files {
             modifiers: Modifiers::default(),
             width: 1100.0,
             scroll_y: 0.0,
+            generation: Arc::new(AtomicU64::new(0)),
+            shown_at: Instant::now(),
             viewport_h: 600.0,
             stamp: None,
             theme_id: fellowship_theme::current().0.id.clone(),
@@ -147,14 +155,18 @@ impl Files {
             places: places::all(),
         };
         files.load(start_dir());
-        (files, Task::none())
+        let count = files.start_counting();
+        (files, count)
     }
 
     /// Show a folder. A folder that can't be read leaves the view where it
     /// was and says why (old Nautilus showed a dialog).
     fn load(&mut self, dir: PathBuf) -> bool {
+        let started = Instant::now();
         match folder::read(&dir, &self.mime) {
             Ok(all) => {
+                tracing::info!(folder = %dir.display(), items = all.len(), ms = started.elapsed().as_millis() as u64, "folder shown");
+                self.shown_at = Instant::now();
                 self.stamp = folder::stamp(&dir);
                 self.folder = self.prefs.folder(&dir);
                 self.dir = dir;
@@ -197,19 +209,38 @@ impl Files {
             self.back.push(from);
             self.forward.clear();
         }
-        self.scroll_top()
+        Task::batch([self.scroll_top(), self.start_counting()])
+    }
+
+    /// Count the items in this folder's subfolders in the background,
+    /// those in view first. Anything already counted keeps its number.
+    fn start_counting(&mut self) -> Task<Message> {
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut dirs: Vec<PathBuf> = self.visible.iter().filter(|e| e.is_dir && e.items == Count::Pending).map(|e| e.path.clone()).collect();
+        dirs.extend(self.all.iter().filter(|e| e.is_dir && e.hidden && e.items == Count::Pending && !self.prefs.show_hidden).map(|e| e.path.clone()));
+        if dirs.is_empty() {
+            return Task::none();
+        }
+        Task::run(folder::count_in_background(dirs, generation, self.generation.clone()), Message::Counted)
     }
 
     fn reload(&mut self) -> Task<Message> {
         let keep = self.selected_names();
-        if let Ok(all) = folder::read(&self.dir, &self.mime) {
+        if let Ok(mut all) = folder::read(&self.dir, &self.mime) {
+            // Folders already counted keep their numbers; only new ones wait.
+            let known: std::collections::HashMap<&Path, Count> = self.all.iter().map(|e| (e.path.as_path(), e.items)).collect();
+            for e in &mut all {
+                if let Some(&n) = known.get(e.path.as_path()) {
+                    e.items = n;
+                }
+            }
             self.all = all;
             self.stamp = folder::stamp(&self.dir);
             self.error = None;
         }
         self.places = places::all();
         self.refilter(&keep);
-        Task::none()
+        self.start_counting()
     }
 
     fn scroll_top(&mut self) -> Task<Message> {
@@ -389,7 +420,7 @@ impl Files {
                     if self.load(dir) {
                         self.forward.push(from);
                     }
-                    self.scroll_top()
+                    Task::batch([self.scroll_top(), self.start_counting()])
                 }
                 None => Task::none(),
             },
@@ -399,7 +430,7 @@ impl Files {
                     if self.load(dir) {
                         self.back.push(from);
                     }
-                    self.scroll_top()
+                    Task::batch([self.scroll_top(), self.start_counting()])
                 }
                 None => Task::none(),
             },
@@ -563,6 +594,21 @@ impl Files {
                 }
                 if folder::stamp(&self.dir) != self.stamp {
                     return self.reload();
+                }
+                Task::none()
+            }
+            Message::Counted(batch) => {
+                if batch.generation != self.generation.load(Ordering::Relaxed) {
+                    return Task::none();
+                }
+                let counts: std::collections::HashMap<PathBuf, Count> = batch.counts.into_iter().collect();
+                for e in self.all.iter_mut().chain(self.visible.iter_mut()) {
+                    if let Some(&n) = counts.get(&e.path) {
+                        e.items = n;
+                    }
+                }
+                if batch.done {
+                    tracing::info!(ms = self.shown_at.elapsed().as_millis() as u64, "subfolder counts filled in");
                 }
                 Task::none()
             }
