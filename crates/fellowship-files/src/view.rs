@@ -8,7 +8,9 @@ use iced::{Alignment, Element, Length};
 
 use crate::folder::{self, Entry, SortKey};
 use crate::prefs::{ViewKind, ZOOMS};
-use crate::{Files, LOCATION_ID, MenuId, Message, VIEW_ID, icons, menus, places, style};
+use crate::actions::{Action, RENAME_ID};
+use crate::dnd::Dnd;
+use crate::{Files, LOCATION_ID, MenuId, Message, VIEW_ID, dialogs, icons, menus, places, style};
 
 const MENU_BAR_HEIGHT: f32 = 32.0;
 
@@ -230,12 +232,19 @@ fn side_pane(s: &Files) -> Element<'_, Message> {
         } else {
             s.icons.folder(18.0)
         };
-        button(row![icon, label].spacing(10).align_y(Alignment::Center))
+        let target = p.path.is_some() && s.dragging().is_some() && s.over_place == p.path;
+        let b = button(row![icon, label].spacing(10).align_y(Alignment::Center))
             .width(Length::Fill)
             .padding([5, 10])
-            .style(style::place(selected))
-            .on_press(msg)
-            .into()
+            .style(style::place(selected || target))
+            .on_press(msg);
+        match (&p.path, p.waiting) {
+            (Some(path), None) => mouse_area(b)
+                .on_enter(Message::Dnd(Dnd::OverPlace(path.clone())))
+                .on_exit(Message::Dnd(Dnd::LeftPlace(path.clone())))
+                .into(),
+            _ => b.into(),
+        }
     };
     let mut list = column![text("Places").size(13).style(style::heading)].spacing(2);
     for p in &s.places.0 {
@@ -248,6 +257,21 @@ fn side_pane(s: &Files) -> Element<'_, Message> {
         }
     }
     container(scrollable(list.padding([10, 8]))).width(220).height(Length::Fill).style(style::chrome).into()
+}
+
+/// While an item is being renamed, its name is an edit field.
+fn rename_field<'a>(s: &Files, e: &Entry) -> Option<Element<'a, Message>> {
+    let (path, name) = s.renaming.as_ref()?;
+    (path == &e.path).then(|| {
+        text_input("", name)
+            .id(RENAME_ID)
+            .on_input(|v| Message::Act(Action::RenameEdit(v)))
+            .on_submit(Message::Act(Action::RenameCommit))
+            .style(style::location_input)
+            .size(13)
+            .padding([2, 4])
+            .into()
+    })
 }
 
 /// A name cut to fit about `lines` lines of a cell.
@@ -285,7 +309,11 @@ fn icon_view(s: &Files) -> Element<'_, Message> {
         for (k, e) in s.visible.iter().enumerate().skip(r * cols).take(cols) {
             let i = k;
             let selected = s.selected.get(i).copied().unwrap_or(false);
-            let mut cell = column![picture_or_icon(s, e, size), text(fit(&e.name, per_line, 3)).size(13).align_x(Alignment::Center).width(Length::Fill)]
+            let label: Element<'_, Message> = match rename_field(s, e) {
+                Some(field) => field,
+                None => text(fit(&e.name, per_line, 3)).size(13).align_x(Alignment::Center).width(Length::Fill).into(),
+            };
+            let mut cell = column![picture_or_icon(s, e, size), label]
                 .spacing(4)
                 .align_x(Alignment::Center);
             // More about each item as you zoom in, as old Nautilus did.
@@ -296,8 +324,17 @@ fn icon_view(s: &Files) -> Element<'_, Message> {
             if zoom >= 5 {
                 cell = cell.push(text(folder::date_text(e.modified)).size(11).style(style::muted).align_x(Alignment::Center).width(Length::Fill));
             }
-            let boxed = container(cell).width(width).height(height).padding(6).clip(true).style(style::item(selected));
-            line = line.push(mouse_area(boxed).on_press(Message::Select(i)).on_double_click(Message::Open(i)));
+            let target = s.drop_target().as_deref() == Some(e.path.as_path());
+            let boxed = container(cell).width(width).height(height).padding(6).clip(true).style(move |t: &iced::Theme| if target { style::drop_target(t) } else { style::item(selected)(t) });
+            line = line.push(
+                mouse_area(boxed)
+                    .on_press(Message::Select(i))
+                    .on_double_click(Message::Open(i))
+                    .on_right_press(Message::Act(Action::Context(Some(i))))
+                    .on_middle_press(Message::Dnd(Dnd::MiddlePress(i)))
+                    .on_enter(Message::Dnd(Dnd::Over(i)))
+                    .on_exit(Message::Dnd(Dnd::Left(i))),
+            );
         }
         grid = grid.push(container(line).height(step));
     }
@@ -334,15 +371,30 @@ fn list_view(s: &Files) -> Element<'_, Message> {
         let selected = s.selected.get(i).copied().unwrap_or(false);
         let size_text = if e.is_dir { item_count(e.items) } else { folder::size_text(e.size) };
         let line = row![
-            row![entry_icon(s, e, size), text(e.name.clone()).size(14)].spacing(8).align_y(Alignment::Center).width(Length::Fill),
+            row![
+                entry_icon(s, e, size),
+                rename_field(s, e).unwrap_or_else(|| text(e.name.clone()).size(14).into())
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
             text(size_text).size(13).width(110),
             text(s.mime.describe(&e.mime)).size(13).width(210),
             text(folder::date_text(e.modified)).size(13).width(220),
         ]
         .spacing(0)
         .align_y(Alignment::Center);
-        let boxed = container(line).padding([0, 16]).height(h).align_y(Alignment::Center).width(Length::Fill).style(style::row(i, selected));
-        rows = rows.push(mouse_area(boxed).on_press(Message::Select(i)).on_double_click(Message::Open(i)));
+        let target = s.drop_target().as_deref() == Some(e.path.as_path());
+        let boxed = container(line).padding([0, 16]).height(h).align_y(Alignment::Center).width(Length::Fill).style(move |t: &iced::Theme| if target { style::drop_target(t) } else { style::row(i, selected)(t) });
+        rows = rows.push(
+            mouse_area(boxed)
+                .on_press(Message::Select(i))
+                .on_double_click(Message::Open(i))
+                .on_right_press(Message::Act(Action::Context(Some(i))))
+                .on_middle_press(Message::Dnd(Dnd::MiddlePress(i)))
+                    .on_enter(Message::Dnd(Dnd::Over(i)))
+                .on_exit(Message::Dnd(Dnd::Left(i))),
+        );
     }
     rows.push(space().height(s.visible.len().saturating_sub(range.end) as f32 * h)).into()
 }
@@ -373,10 +425,21 @@ fn content(s: &Files) -> Element<'_, Message> {
         .height(Length::Fill)
         .on_scroll(|v| Message::Scrolled(v.absolute_offset().y, v.bounds().height));
     let mut area = column![];
+    if s.in_trash() {
+        // Old Nautilus's bar across the top of the Trash.
+        let empty = button(text("Empty Trash").size(13)).padding([4, 12]).style(style::crumb(false));
+        let empty = if s.all.is_empty() { empty } else { empty.on_press(Message::Act(Action::EmptyTrash)) };
+        area = area.push(
+            container(row![text("Trash").size(14).width(Length::Fill), empty].align_y(Alignment::Center))
+                .padding([6, 14])
+                .width(Length::Fill)
+                .style(style::chrome),
+        );
+    }
     if s.folder.view == ViewKind::List && !s.visible.is_empty() {
         area = area.push(list_header(s));
     }
-    area = area.push(mouse_area(scroller).on_press(Message::ClearSelection));
+    area = area.push(mouse_area(scroller).on_press(Message::ClearSelection).on_right_press(Message::Act(Action::Context(None))));
     container(area).width(Length::Fill).height(Length::Fill).style(style::view_area).into()
 }
 
@@ -449,12 +512,14 @@ fn page(s: &Files) -> Element<'_, Message> {
     if s.prefs.status_bar || s.notice.is_some() {
         page = page.push(container(text(status_text(s)).size(13)).padding([5, 12]).width(Length::Fill).style(style::status_bar));
     }
-    match s.menu {
-        None => page.into(),
-        Some(id) => {
-            // Under the menu bar, a click anywhere closes the menu.
-            let closer = column![space().height(MENU_BAR_HEIGHT), mouse_area(space().width(Length::Fill).height(Length::Fill)).on_press(Message::Menu(None))];
-            stack![page, closer, dropdown(s, id)].into()
-        }
+    let mut layers = stack![page];
+    if let Some(id) = s.menu {
+        // Under the menu bar, a click anywhere closes the menu.
+        let closer = column![space().height(MENU_BAR_HEIGHT), mouse_area(space().width(Length::Fill).height(Length::Fill)).on_press(Message::Menu(None))];
+        layers = layers.push(closer).push(dropdown(s, id));
     }
+    for overlay in [dialogs::progress(s), dialogs::drag_label(s), dialogs::drop_menu(s), dialogs::context_menu(s), dialogs::properties(s), dialogs::confirm(s), dialogs::conflict(s)].into_iter().flatten() {
+        layers = layers.push(overlay);
+    }
+    layers.into()
 }

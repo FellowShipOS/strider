@@ -129,9 +129,10 @@ opens a folder and closes the one you came from.
    hidden files, the Places pane, the status bar, type-ahead, keyboard
    navigation, opening files in their apps, and the view following changes
    on disk.
-2. **Move things.** New folder, rename, copy/cut/paste, drag and drop,
-   Trash (and restore), deleting for good, the File Operations window, the
-   name-conflict dialog, Properties: Basic.
+2. **Move things** — *built 2026-11-18* (`tests/strider-ops.sh`). New
+   folder, rename, copy/cut/paste, drag and drop, Trash (and restore),
+   deleting for good, the File Operations panel, the name-conflict dialog,
+   Properties: Basic, right-click menus, and **undo and redo** (below).
 3. **Drives and network.** USB drives and disks (mount, eject), network
    places through GIO, FellowshipOS NAS shares, Open With and the
    Permissions tab.
@@ -168,6 +169,59 @@ Known limits:
   (`FELLOWSHIP_FILES_COUNT_DELAY_MS`, a test-only stand-in for a slow disk):
   a folder of 2,000 folders shows within about 0.1 s while its counts take
   4.3 s.
+
+## Milestone 2: moving things (2026-11-18)
+
+- **Undo and redo** (Chris: "Ctrl+Z is my super power", so a must, though
+  GNOME 2 Nautilus had none). Ctrl+Z, Shift+Ctrl+Z (or Ctrl+Y); the Edit
+  menu names what it will undo ("Undo Move to Trash"). Every operation
+  leaves a record of what it changed; reversing a record leaves the record
+  that redoes it. Undoable: create folder, rename, copy (the copies go to the
+  Trash), move, cut and paste, move to Trash (restored), restore (trashed
+  again), links made by a drop. Not undoable, and the question says so:
+  deleting for good and emptying the Trash. The last 50 steps are kept, per
+  window.
+- **The Trash** follows the freedesktop Trash specification directly
+  (`trash.rs`), not through GIO as first planned: no GIO binding is
+  available, and the spec is what GIO itself writes, so Strider, Nemo and the
+  file dialogs still share one Trash. Items on another disk go to that disk's
+  `.Trash-$UID`. The Trash view has old Nautilus's "Empty Trash" bar and
+  Restore in its menus.
+- **Copy, cut and paste** travel as Nautilus's own clipboard text
+  (`x-special/nautilus-clipboard`, then `copy` or `cut`, then file URIs), so
+  separate Strider windows (separate programs) paste each other's files.
+  Because a Wayland clipboard lives in the program that copied, Strider also
+  keeps the list in `$XDG_RUNTIME_DIR/strider-clipboard` for when the source
+  window has closed. Pasting into the folder a file came from makes
+  "name (copy)", "(another copy)", "(3rd copy)"…
+- **Drag and drop** inside Strider: onto a folder, a place in the side pane,
+  or empty space. Within one disk a drag moves, between disks it copies;
+  Ctrl copies, Shift moves, Alt or a middle-button drag asks (Move Here,
+  Copy Here, Link Here, Cancel). A label by the pointer says what a drop
+  will do; the folder under it lights up.
+- **Name already taken**: both items with size and date, Replace (the old
+  one goes to the Trash), Skip, Rename (to a suggested free name, editable),
+  Merge for folders, Cancel, and "Do this for every name that's taken".
+- **File Operations**: copies and moves run on their own thread; anything
+  still going after half a second shows in a panel with progress and
+  Cancel, which removes a half-copied file.
+- **Properties** (Alt+Enter): Basic tab, with a folder's contents counted in
+  the background. Permissions and Open With are shown, marked for milestone 3.
+- **Keyboard**: F2 rename, Delete trash, Shift+Delete delete for good
+  (asks), Shift+Ctrl+N new folder, Shift+F10 or the Menu key for the
+  right-click menu; in dialogs Enter takes the main answer, Escape cancels.
+
+Known limits of milestone 2:
+
+- Dragging to or from **other programs** isn't built: iced has no Wayland
+  drag-and-drop for apps. Within Strider it works.
+- The File Operations panel sits in the window rather than in a window of
+  its own, as GNOME 2 had it.
+- **Alt+drag** can't be checked in a nested session (Alt moves windows
+  there); the middle-button drag that asks the same question is tested.
+- `tests/strider-ops.sh` uses two test-only slowdowns,
+  `FELLOWSHIP_FILES_COPY_DELAY_MS` and (in `tests/files.sh`)
+  `FELLOWSHIP_FILES_COUNT_DELAY_MS`.
 
 ## Thumbnails (2026-11-18)
 

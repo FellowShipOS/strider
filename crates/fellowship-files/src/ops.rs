@@ -1,0 +1,621 @@
+//! File operations: copying, moving, trashing, restoring and deleting, run
+//! on a thread of their own so the window never waits, reporting progress,
+//! asking when a name is taken, and leaving behind what's needed to undo them.
+//!
+//! Undo (Chris, 2026-11-18: "Ctrl+Z is my super power"): every finished
+//! operation leaves a `Record` of what it changed, and every record knows
+//! how to reverse itself; reversing it leaves the record that redoes it. So
+//! undo and redo are the same machinery run in opposite directions.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::trash::{self, Trashed};
+
+/// What happened, in a form that can be reversed.
+#[derive(Debug, Clone)]
+pub enum Record {
+    /// Items moved or renamed: (from, to).
+    Moved(Vec<(PathBuf, PathBuf)>),
+    /// Copies made, which undo moves to the Trash.
+    Copied(Vec<PathBuf>),
+    /// A folder made, which undo moves to the Trash.
+    Created(PathBuf),
+    /// Items moved to the Trash.
+    Trashed(Vec<Trashed>),
+    /// Items restored from the Trash, which undo trashes again.
+    Restored(Vec<PathBuf>),
+    /// Links made by a drop, which undo moves to the Trash.
+    Linked(Vec<PathBuf>),
+}
+
+impl Record {
+    /// "Undo Move to Trash", "Redo Rename"…
+    pub fn label(&self) -> &'static str {
+        match self {
+            Record::Moved(v) if v.len() == 1 && v[0].0.parent() == v[0].1.parent() => "Rename",
+            Record::Moved(_) => "Move",
+            Record::Copied(_) => "Copy",
+            Record::Created(_) => "Create Folder",
+            Record::Trashed(_) => "Move to Trash",
+            Record::Restored(_) => "Restore",
+            Record::Linked(_) => "Make Link",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Job {
+    Copy { sources: Vec<PathBuf>, dest: PathBuf },
+    Move { sources: Vec<PathBuf>, dest: PathBuf },
+    Trash(Vec<PathBuf>),
+    Restore(Vec<PathBuf>),
+    Delete(Vec<PathBuf>),
+    /// Reverse a record: undo or redo.
+    Reverse(Record),
+}
+
+impl Job {
+    pub fn title(&self) -> String {
+        match self {
+            Job::Copy { sources, .. } => format!("Copying {}", count(sources.len())),
+            Job::Move { sources, .. } => format!("Moving {}", count(sources.len())),
+            Job::Trash(v) => format!("Moving {} to the Trash", count(v.len())),
+            Job::Restore(v) => format!("Restoring {}", count(v.len())),
+            Job::Delete(v) => format!("Deleting {}", count(v.len())),
+            Job::Reverse(r) => format!("Undoing {}", r.label()),
+        }
+    }
+}
+
+fn count(n: usize) -> String {
+    if n == 1 { "1 item".into() } else { format!("{n} items") }
+}
+
+/// What to do when an item's name is already taken where it's going.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    Replace,
+    Skip,
+    /// Use this name instead.
+    Rename(String),
+    /// Folders: copy into the existing one.
+    Merge,
+    Cancel,
+}
+
+#[derive(Debug, Clone)]
+pub struct Conflict {
+    pub source: PathBuf,
+    pub target: PathBuf,
+    pub both_folders: bool,
+    pub suggestion: String,
+}
+
+/// A wrapper so a reply channel can ride in a message.
+#[derive(Clone)]
+pub struct Reply(pub std::sync::mpsc::Sender<(Answer, bool)>);
+impl std::fmt::Debug for Reply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Reply")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Event {
+    Progress { id: u64, done: u64, total: u64, now: String },
+    /// A name is taken; the answer (and "apply to all") goes back on `reply`.
+    Ask { id: u64, conflict: Conflict, reply: Reply },
+    Finished { id: u64, record: Option<Record>, errors: Vec<String>, cancelled: bool, reversing: bool },
+}
+
+pub struct Running {
+    pub id: u64,
+    pub title: String,
+    pub cancel: Arc<AtomicBool>,
+    pub started: std::time::Instant,
+    pub done: u64,
+    pub total: u64,
+    pub now: String,
+}
+
+/// Start a job on its own thread. Events arrive on the returned stream.
+pub fn start(id: u64, job: Job) -> (Running, iced::futures::channel::mpsc::UnboundedReceiver<Event>) {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = iced::futures::channel::mpsc::unbounded();
+    let running = Running { id, title: job.title(), cancel: cancel.clone(), started: std::time::Instant::now(), done: 0, total: 0, now: String::new() };
+    std::thread::spawn(move || {
+        let reversing = matches!(job, Job::Reverse(_));
+        let mut w = Worker { id, tx: tx.clone(), cancel, errors: Vec::new(), done: 0, total: 0, apply_all: None, last_report: std::time::Instant::now() };
+        let record = w.run(job);
+        let cancelled = w.cancelled();
+        let _ = tx.unbounded_send(Event::Finished { id, record, errors: w.errors, cancelled, reversing });
+    });
+    (running, rx)
+}
+
+struct Worker {
+    id: u64,
+    tx: iced::futures::channel::mpsc::UnboundedSender<Event>,
+    cancel: Arc<AtomicBool>,
+    errors: Vec<String>,
+    done: u64,
+    total: u64,
+    apply_all: Option<Answer>,
+    last_report: std::time::Instant,
+}
+
+/// Bytes in a file or folder, for progress.
+fn weight(path: &Path) -> u64 {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => std::fs::read_dir(path).map(|r| r.flatten().map(|e| weight(&e.path())).sum::<u64>()).unwrap_or(0) + 1,
+        Ok(m) => m.len().max(1),
+        Err(_) => 1,
+    }
+}
+
+fn name_of(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// "photo (copy).jpg", "photo (another copy).jpg", "photo (3rd copy).jpg",
+/// as old Nautilus named duplicates.
+pub fn copy_name(name: &str, is_dir: bool, n: usize) -> String {
+    let (stem, ext) = match name.rfind('.') {
+        Some(dot) if !is_dir && dot > 0 => (&name[..dot], &name[dot..]),
+        _ => (name, ""),
+    };
+    let tag = match n {
+        1 => "copy".to_string(),
+        2 => "another copy".to_string(),
+        n => {
+            let suffix = match (n % 10, n % 100) {
+                (1, x) if x != 11 => "st",
+                (2, x) if x != 12 => "nd",
+                (3, x) if x != 13 => "rd",
+                _ => "th",
+            };
+            format!("{n}{suffix} copy")
+        }
+    };
+    format!("{stem} ({tag}){ext}")
+}
+
+/// A free name in `dir` for a copy of `name`.
+pub fn free_copy_name(dir: &Path, name: &str, is_dir: bool) -> PathBuf {
+    (1..).map(|n| dir.join(copy_name(name, is_dir, n))).find(|p| p.symlink_metadata().is_err()).unwrap()
+}
+
+impl Worker {
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    fn report(&mut self, now: &str, force: bool) {
+        if force || self.last_report.elapsed().as_millis() >= 100 {
+            self.last_report = std::time::Instant::now();
+            let _ = self.tx.unbounded_send(Event::Progress { id: self.id, done: self.done, total: self.total, now: now.to_string() });
+        }
+    }
+
+    fn ask(&mut self, source: &Path, target: &Path) -> Answer {
+        if let Some(a) = &self.apply_all {
+            return a.clone();
+        }
+        let both_folders = source.is_dir() && target.is_dir();
+        let suggestion = name_of(&free_copy_name(target.parent().unwrap_or(Path::new("/")), &name_of(target), source.is_dir()));
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let conflict = Conflict { source: source.to_path_buf(), target: target.to_path_buf(), both_folders, suggestion };
+        if self.tx.unbounded_send(Event::Ask { id: self.id, conflict, reply: Reply(reply_tx) }).is_err() {
+            return Answer::Cancel;
+        }
+        match reply_rx.recv() {
+            Ok((answer, all)) => {
+                if all && !matches!(answer, Answer::Rename(_)) {
+                    self.apply_all = Some(answer.clone());
+                }
+                if answer == Answer::Cancel {
+                    self.cancel.store(true, Ordering::Relaxed);
+                }
+                answer
+            }
+            Err(_) => Answer::Cancel,
+        }
+    }
+
+    fn run(&mut self, job: Job) -> Option<Record> {
+        match job {
+            Job::Copy { sources, dest } => {
+                self.total = sources.iter().map(|s| weight(s)).sum();
+                let mut made = Vec::new();
+                for src in sources {
+                    if self.cancelled() {
+                        break;
+                    }
+                    // Into the folder it's already in: a "(copy)".
+                    let target = if src.parent() == Some(dest.as_path()) {
+                        free_copy_name(&dest, &name_of(&src), src.is_dir())
+                    } else {
+                        dest.join(name_of(&src))
+                    };
+                    if let Some(t) = self.place(&src, &target, false) {
+                        made.push(t);
+                    }
+                }
+                (!made.is_empty()).then_some(Record::Copied(made))
+            }
+            Job::Move { sources, dest } => {
+                self.total = sources.len() as u64;
+                let mut moved = Vec::new();
+                for src in sources {
+                    if self.cancelled() {
+                        break;
+                    }
+                    if src.parent() == Some(dest.as_path()) {
+                        continue;
+                    }
+                    if dest.starts_with(&src) {
+                        self.errors.push(format!("\u{201c}{}\u{201d} can't be moved into itself.", name_of(&src)));
+                        continue;
+                    }
+                    let target = dest.join(name_of(&src));
+                    if let Some(t) = self.place(&src, &target, true) {
+                        moved.push((src, t));
+                    }
+                    self.done += 1;
+                }
+                (!moved.is_empty()).then_some(Record::Moved(moved))
+            }
+            Job::Trash(paths) => {
+                self.total = paths.len() as u64;
+                let mut items = Vec::new();
+                for p in paths {
+                    if self.cancelled() {
+                        break;
+                    }
+                    self.report(&name_of(&p), false);
+                    match trash::trash(&p) {
+                        Ok(t) => items.push(t),
+                        Err(e) => self.errors.push(e),
+                    }
+                    self.done += 1;
+                }
+                (!items.is_empty()).then_some(Record::Trashed(items))
+            }
+            Job::Restore(files) => {
+                self.total = files.len() as u64;
+                let mut back = Vec::new();
+                for f in files {
+                    match trash::record(&f) {
+                        Some(item) => match trash::restore(&item) {
+                            Ok(p) => back.push(p),
+                            Err(e) => self.errors.push(e),
+                        },
+                        None => self.errors.push(format!("\u{201c}{}\u{201d} has no record of where it came from.", name_of(&f))),
+                    }
+                    self.done += 1;
+                }
+                (!back.is_empty()).then_some(Record::Restored(back))
+            }
+            Job::Delete(paths) => {
+                self.total = paths.len() as u64;
+                for p in paths {
+                    if self.cancelled() {
+                        break;
+                    }
+                    self.report(&name_of(&p), false);
+                    let in_trash = p.parent().is_some_and(trash::is_trash_folder);
+                    let done = if in_trash { trash::purge(&p) } else { trash::delete(&p) };
+                    if let Err(e) = done {
+                        self.errors.push(e);
+                    }
+                    self.done += 1;
+                }
+                // Deleting for good can't be undone; the confirmation says so.
+                None
+            }
+            Job::Reverse(record) => self.reverse(record),
+        }
+    }
+
+    fn reverse(&mut self, record: Record) -> Option<Record> {
+        match record {
+            Record::Moved(pairs) => {
+                let mut back = Vec::new();
+                for (from, to) in pairs.into_iter().rev() {
+                    if from.symlink_metadata().is_ok() {
+                        self.errors.push(format!("\u{201c}{}\u{201d} can't go back: something with that name is there now.", from.display()));
+                        continue;
+                    }
+                    match move_one(&to, &from) {
+                        Ok(()) => back.push((to, from)),
+                        Err(e) => self.errors.push(e),
+                    }
+                }
+                (!back.is_empty()).then_some(Record::Moved(back))
+            }
+            Record::Copied(made) => self.run(Job::Trash(made)),
+            Record::Created(dir) => self.run(Job::Trash(vec![dir])),
+            Record::Trashed(items) => {
+                let mut back = Vec::new();
+                for item in items {
+                    match trash::restore(&item) {
+                        Ok(p) => back.push(p),
+                        Err(e) => self.errors.push(e),
+                    }
+                }
+                (!back.is_empty()).then_some(Record::Restored(back))
+            }
+            Record::Restored(paths) | Record::Linked(paths) => self.run(Job::Trash(paths)),
+        }
+    }
+
+    /// Copy or move one item to `target`, asking if its name is taken.
+    /// Returns where it ended up.
+    fn place(&mut self, src: &Path, target: &Path, moving: bool) -> Option<PathBuf> {
+        let mut target = target.to_path_buf();
+        let mut merge = false;
+        if target.symlink_metadata().is_ok() {
+            match self.ask(src, &target) {
+                Answer::Skip | Answer::Cancel => return None,
+                Answer::Rename(name) => target.set_file_name(name),
+                Answer::Merge => merge = true,
+                Answer::Replace => {
+                    if let Err(e) = trash::trash(&target).map(|_| ()).or_else(|_| trash::delete(&target)) {
+                        self.errors.push(e);
+                        return None;
+                    }
+                }
+            }
+        }
+        if moving && !merge {
+            if std::fs::rename(src, &target).is_ok() {
+                return Some(target);
+            }
+            // Another disk: copy, then remove the original.
+            if self.copy_tree(src, &target) && !self.cancelled() {
+                if let Err(e) = trash::delete(src) {
+                    self.errors.push(e);
+                }
+                return Some(target);
+            }
+            return None;
+        }
+        let ok = self.copy_tree(src, &target);
+        if ok && moving && !self.cancelled() {
+            let _ = trash::delete(src);
+        }
+        ok.then_some(target)
+    }
+
+    fn copy_tree(&mut self, src: &Path, dst: &Path) -> bool {
+        if self.cancelled() {
+            return false;
+        }
+        let meta = match std::fs::symlink_metadata(src) {
+            Ok(m) => m,
+            Err(e) => {
+                self.errors.push(format!("{}: {e}", src.display()));
+                return false;
+            }
+        };
+        if meta.file_type().is_symlink() {
+            let to = std::fs::read_link(src).ok();
+            return match to.map(|to| std::os::unix::fs::symlink(to, dst)) {
+                Some(Ok(())) => true,
+                _ => {
+                    self.errors.push(format!("Couldn't copy the link {}.", src.display()));
+                    false
+                }
+            };
+        }
+        if meta.is_dir() {
+            if let Err(e) = std::fs::create_dir(dst) {
+                if e.kind() != std::io::ErrorKind::AlreadyExists {
+                    self.errors.push(format!("Couldn't make {}: {e}", dst.display()));
+                    return false;
+                }
+            }
+            let _ = std::fs::set_permissions(dst, meta.permissions());
+            self.done += 1;
+            let children: Vec<PathBuf> = std::fs::read_dir(src).map(|r| r.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+            let mut ok = true;
+            for child in children {
+                let target = dst.join(name_of(&child));
+                if target.symlink_metadata().is_ok() && !child.is_dir() {
+                    // Merging folders: a file already there is a conflict too.
+                    match self.ask(&child, &target) {
+                        Answer::Skip => continue,
+                        Answer::Cancel => return false,
+                        Answer::Rename(name) => {
+                            ok &= self.copy_tree(&child, &dst.join(name));
+                            continue;
+                        }
+                        _ => {
+                            let _ = trash::delete(&target);
+                        }
+                    }
+                }
+                ok &= self.copy_tree(&child, &target);
+            }
+            return ok;
+        }
+        match self.copy_file(src, dst, &meta) {
+            Ok(()) => true,
+            Err(e) => {
+                let _ = std::fs::remove_file(dst);
+                if !self.cancelled() {
+                    self.errors.push(format!("Couldn't copy \u{201c}{}\u{201d}: {e}", name_of(src)));
+                }
+                false
+            }
+        }
+    }
+
+    fn copy_file(&mut self, src: &Path, dst: &Path, meta: &std::fs::Metadata) -> std::io::Result<()> {
+        use std::io::{Read, Write};
+        let mut from = std::fs::File::open(src)?;
+        let mut to = std::fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
+        let mut buf = vec![0u8; 1 << 20];
+        let name = name_of(src);
+        // Tests slow copying down (per megabyte) to reach Cancel in time.
+        let delay = std::env::var("FELLOWSHIP_FILES_COPY_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok());
+        loop {
+            if self.cancelled() {
+                return Err(std::io::Error::other("cancelled"));
+            }
+            if let Some(ms) = delay {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+            let n = from.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            to.write_all(&buf[..n])?;
+            self.done += n as u64;
+            self.report(&name, false);
+        }
+        to.set_permissions(meta.permissions())?;
+        if let Ok(mtime) = meta.modified() {
+            let _ = to.set_modified(mtime);
+        }
+        Ok(())
+    }
+}
+
+/// Move one item, across disks if need be (used by undo).
+fn move_one(from: &Path, to: &Path) -> Result<(), String> {
+    if std::fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    let (tx, _rx) = iced::futures::channel::mpsc::unbounded();
+    let mut w = Worker { id: 0, tx, cancel: Arc::new(AtomicBool::new(false)), errors: Vec::new(), done: 0, total: 0, apply_all: None, last_report: std::time::Instant::now() };
+    if w.copy_tree(from, to) {
+        trash::delete(from)
+    } else {
+        Err(w.errors.join(" "))
+    }
+}
+
+/// Make links to `sources` in `dest` (a drop's "Link Here").
+pub fn link(sources: &[PathBuf], dest: &Path) -> (Option<Record>, Vec<String>) {
+    let mut made = Vec::new();
+    let mut errors = Vec::new();
+    for src in sources {
+        let name = name_of(src);
+        let mut target = dest.join(format!("Link to {name}"));
+        let mut n = 2;
+        while target.symlink_metadata().is_ok() {
+            target = dest.join(format!("Link to {name} ({n})"));
+            n += 1;
+        }
+        match std::os::unix::fs::symlink(src, &target) {
+            Ok(()) => made.push(target),
+            Err(e) => errors.push(format!("Couldn't make a link to \u{201c}{name}\u{201d}: {e}")),
+        }
+    }
+    ((!made.is_empty()).then_some(Record::Linked(made)), errors)
+}
+
+/// Rename in place, at once (no thread: it's one quick call).
+pub fn rename(from: &Path, new_name: &str) -> Result<Record, String> {
+    let new_name = new_name.trim();
+    if new_name.is_empty() || new_name == "." || new_name == ".." {
+        return Err("A name can't be empty.".into());
+    }
+    if new_name.contains('/') {
+        return Err("A name can't contain \u{201c}/\u{201d}.".into());
+    }
+    let to = from.with_file_name(new_name);
+    if to == from {
+        return Err(String::new());
+    }
+    if to.symlink_metadata().is_ok() && !same_ignoring_case(from, &to) {
+        return Err(format!("The name \u{201c}{new_name}\u{201d} is already taken in this folder."));
+    }
+    std::fs::rename(from, &to).map_err(|e| format!("Couldn't rename \u{201c}{}\u{201d}: {e}", name_of(from)))?;
+    Ok(Record::Moved(vec![(from.to_path_buf(), to)]))
+}
+
+fn same_ignoring_case(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+}
+
+/// Make "untitled folder", "untitled folder 2"… in `dir`.
+pub fn new_folder(dir: &Path) -> Result<(PathBuf, Record), String> {
+    for n in 1..1000 {
+        let name = if n == 1 { "untitled folder".to_string() } else { format!("untitled folder {n}") };
+        let path = dir.join(&name);
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok((path.clone(), Record::Created(path))),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Couldn't make a folder here: {e}")),
+        }
+    }
+    Err("Couldn't find a free name for a new folder.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_names_like_old_nautilus() {
+        assert_eq!(copy_name("photo.jpg", false, 1), "photo (copy).jpg");
+        assert_eq!(copy_name("photo.jpg", false, 2), "photo (another copy).jpg");
+        assert_eq!(copy_name("photo.jpg", false, 3), "photo (3rd copy).jpg");
+        assert_eq!(copy_name("photo.jpg", false, 11), "photo (11th copy).jpg");
+        assert_eq!(copy_name("photo.jpg", false, 22), "photo (22nd copy).jpg");
+        assert_eq!(copy_name("Projects", true, 1), "Projects (copy)");
+        assert_eq!(copy_name(".bashrc", false, 1), ".bashrc (copy)");
+    }
+
+    fn drain(rx: &mut iced::futures::channel::mpsc::UnboundedReceiver<Event>) -> (Option<Record>, Vec<String>) {
+        loop {
+            match rx.try_next() {
+                Ok(Some(Event::Finished { record, errors, .. })) => return (record, errors),
+                Ok(Some(Event::Ask { reply, .. })) => {
+                    reply.0.send((Answer::Skip, false)).unwrap();
+                }
+                Ok(Some(_)) => {}
+                _ => std::thread::sleep(std::time::Duration::from_millis(5)),
+            }
+        }
+    }
+
+    #[test]
+    fn copy_then_undo_then_redo() {
+        let _turn = crate::trash::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = std::env::temp_dir().join(format!("strider-ops-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("a/sub")).unwrap();
+        std::fs::create_dir_all(d.join("b")).unwrap();
+        std::fs::write(d.join("a/sub/f.txt"), "hello").unwrap();
+        unsafe { std::env::set_var("XDG_DATA_HOME", d.join("data")) };
+        // Copy a folder tree.
+        let (_r, mut rx) = start(1, Job::Copy { sources: vec![d.join("a")], dest: d.join("b") });
+        let (rec, errs) = drain(&mut rx);
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(std::fs::read_to_string(d.join("b/a/sub/f.txt")).unwrap(), "hello");
+        // Undo: the copy goes to the Trash.
+        let (_r, mut rx) = start(2, Job::Reverse(rec.unwrap()));
+        let (redo, _) = drain(&mut rx);
+        assert!(!d.join("b/a").exists());
+        // Redo: it comes back.
+        let (_r, mut rx) = start(3, Job::Reverse(redo.unwrap()));
+        drain(&mut rx);
+        assert!(d.join("b/a/sub/f.txt").exists());
+        // Copying into the same folder makes a "(copy)".
+        let (_r, mut rx) = start(4, Job::Copy { sources: vec![d.join("a/sub/f.txt")], dest: d.join("a/sub") });
+        drain(&mut rx);
+        assert!(d.join("a/sub/f (copy).txt").exists());
+        // Rename and undo it.
+        let rec = rename(&d.join("a/sub/f.txt"), "g.txt").unwrap();
+        assert_eq!(rec.label(), "Rename");
+        let (_r, mut rx) = start(5, Job::Reverse(rec));
+        drain(&mut rx);
+        assert!(d.join("a/sub/f.txt").exists() && !d.join("a/sub/g.txt").exists());
+        std::fs::remove_dir_all(d).ok();
+    }
+}

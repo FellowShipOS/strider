@@ -1,0 +1,466 @@
+//! What Strider does to files (milestone 2): new folders, renaming in place,
+//! copy, cut and paste, the Trash, deleting for good, undo and redo,
+//! right-click menus and Properties. The heavy work runs in `ops`; this is
+//! the window's side of it.
+
+use std::path::{Path, PathBuf};
+
+use iced::Task;
+
+use crate::ops::{self, Answer, Job, Record};
+use crate::{Files, Message, folder, places, trash};
+
+pub const RENAME_ID: &str = "rename";
+const CLIPBOARD_HEAD: &str = "x-special/nautilus-clipboard";
+const UNDO_LIMIT: usize = 50;
+
+#[derive(Debug, Clone)]
+pub enum Action {
+    NewFolder,
+    StartRename,
+    RenameEdit(String),
+    RenameCommit,
+    RenameCancel,
+    Copy,
+    Cut,
+    Paste,
+    Pasted(Option<String>),
+    Trash,
+    /// Delete for good: asks first.
+    Delete,
+    Restore,
+    EmptyTrash,
+    Confirm(bool),
+    Undo,
+    Redo,
+    Op(ops::Event),
+    CancelOp(u64),
+    ConflictAnswer(Answer),
+    ConflictName(String),
+    ConflictAll(bool),
+    /// Right-click on an item (by index) or on empty space.
+    Context(Option<usize>),
+    CloseContext,
+    Properties,
+    PropertiesTotal(PathBuf, u64, u64),
+    CloseProperties,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Do,
+    Undo,
+    Redo,
+}
+
+pub enum Confirm {
+    Delete(Vec<PathBuf>),
+    EmptyTrash(Vec<PathBuf>),
+}
+
+pub struct ConflictPrompt {
+    pub conflict: ops::Conflict,
+    pub reply: ops::Reply,
+    pub name: String,
+    pub all: bool,
+}
+
+pub struct Properties {
+    pub path: PathBuf,
+    /// For a folder: items and bytes inside, counted in the background.
+    pub total: Option<(u64, u64)>,
+}
+
+/// How a file list travels on the clipboard: Nautilus's own text form, so
+/// Strider windows (each its own program) and Nautilus understand each other.
+pub fn clipboard_text(cut: bool, paths: &[PathBuf]) -> String {
+    let mut out = format!("{CLIPBOARD_HEAD}\n{}\n", if cut { "cut" } else { "copy" });
+    for p in paths {
+        out.push_str(&crate::thumbs::uri(p));
+        out.push('\n');
+    }
+    out
+}
+
+/// On Wayland a copy lives in the program that made it, so closing the
+/// Strider window you copied from would lose it. Strider also leaves the list
+/// here (this session only), and Paste uses it when the clipboard is empty.
+fn kept_clipboard() -> Option<PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join("strider-clipboard"))
+}
+
+fn keep_clipboard(text: &str) {
+    if let Some(f) = kept_clipboard() {
+        let _ = std::fs::write(f, text);
+    }
+}
+
+pub fn parse_clipboard(text: &str) -> Option<(bool, Vec<PathBuf>)> {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next()?;
+    let (cut, rest): (bool, Vec<&str>) = if first == CLIPBOARD_HEAD {
+        let mode = lines.next()?;
+        (mode == "cut", lines.collect())
+    } else {
+        // Plain paths or file URIs, one per line, from anywhere else.
+        (false, std::iter::once(first).chain(lines).collect())
+    };
+    let paths: Vec<PathBuf> = rest
+        .iter()
+        .filter_map(|l| match l.strip_prefix("file://") {
+            Some(p) => Some(PathBuf::from(places::decode(p))),
+            None if l.starts_with('/') => Some(PathBuf::from(l)),
+            None => None,
+        })
+        .filter(|p| p.symlink_metadata().is_ok())
+        .collect();
+    (!paths.is_empty()).then_some((cut, paths))
+}
+
+impl Files {
+    pub fn selected_paths(&self) -> Vec<PathBuf> {
+        self.visible.iter().zip(&self.selected).filter(|(_, s)| **s).map(|(e, _)| e.path.clone()).collect()
+    }
+
+    pub fn in_trash(&self) -> bool {
+        trash::is_trash_folder(&self.dir)
+    }
+
+    pub fn run_job(&mut self, job: Job, direction: Direction) -> Task<Message> {
+        self.ops_id += 1;
+        let (running, rx) = ops::start(self.ops_id, job);
+        self.directions.insert(running.id, direction);
+        self.running.push(running);
+        Task::run(rx, |e| Message::Act(Action::Op(e)))
+    }
+
+    fn remember(&mut self, record: Record, direction: Direction) {
+        match direction {
+            Direction::Do => {
+                self.undo.push(record);
+                self.redo.clear();
+            }
+            Direction::Undo => self.redo.push(record),
+            Direction::Redo => self.undo.push(record),
+        }
+        if self.undo.len() > UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+    }
+
+    fn select_path(&mut self, path: &Path) -> Task<Message> {
+        match self.visible.iter().position(|e| e.path == path) {
+            Some(i) => self.select_index(i),
+            None => Task::none(),
+        }
+    }
+
+    pub fn act(&mut self, action: Action) -> Task<Message> {
+        match action {
+            Action::NewFolder => match ops::new_folder(&self.dir) {
+                Ok((path, record)) => {
+                    self.remember(record, Direction::Do);
+                    let _ = self.reload();
+                    let select = self.select_path(&path);
+                    Task::batch([select, self.act(Action::StartRename)])
+                }
+                Err(e) => {
+                    self.notice(e);
+                    Task::none()
+                }
+            },
+            Action::StartRename => {
+                let Some(path) = self.selected_paths().first().cloned() else { return Task::none() };
+                if self.in_trash() {
+                    self.notice("Items in the Trash can't be renamed; restore them first.");
+                    return Task::none();
+                }
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                // Select the name without its extension, as old Nautilus did.
+                let stem = match name.rfind('.') {
+                    Some(dot) if dot > 0 && !path.is_dir() => name[..dot].chars().count(),
+                    _ => name.chars().count(),
+                };
+                self.renaming = Some((path, name));
+                Task::batch([
+                    iced::widget::operation::focus(RENAME_ID),
+                    iced::widget::operation::select_range(RENAME_ID, 0, stem),
+                ])
+            }
+            Action::RenameEdit(v) => {
+                if let Some((_, name)) = &mut self.renaming {
+                    *name = v;
+                }
+                Task::none()
+            }
+            Action::RenameCommit => {
+                let Some((path, name)) = self.renaming.take() else { return Task::none() };
+                match ops::rename(&path, &name) {
+                    Ok(record) => {
+                        let to = match &record {
+                            Record::Moved(v) => v[0].1.clone(),
+                            _ => path.clone(),
+                        };
+                        self.remember(record, Direction::Do);
+                        let _ = self.reload();
+                        self.select_path(&to)
+                    }
+                    Err(e) => {
+                        if !e.is_empty() {
+                            self.notice(e);
+                        }
+                        Task::none()
+                    }
+                }
+            }
+            Action::RenameCancel => {
+                self.renaming = None;
+                Task::none()
+            }
+            Action::Copy | Action::Cut => {
+                let paths = self.selected_paths();
+                if paths.is_empty() {
+                    return Task::none();
+                }
+                let cut = matches!(action, Action::Cut);
+                let n = paths.len();
+                self.notice(format!("{} {} — paste them with Ctrl+V.", if cut { "Cut" } else { "Copied" }, if n == 1 { "1 item".to_string() } else { format!("{n} items") }));
+                let text = clipboard_text(cut, &paths);
+                keep_clipboard(&text);
+                iced::clipboard::write(text)
+            }
+            Action::Paste => iced::clipboard::read().map(|t| Message::Act(Action::Pasted(t))),
+            Action::Pasted(text) => {
+                let text = match text.filter(|t| !t.trim().is_empty()) {
+                    Some(t) => Some(t),
+                    None => kept_clipboard().and_then(|f| std::fs::read_to_string(f).ok()),
+                };
+                let Some((cut, paths)) = text.as_deref().and_then(parse_clipboard) else {
+                    self.notice("There's nothing to paste.");
+                    return Task::none();
+                };
+                if self.in_trash() {
+                    self.notice("Things can't be pasted into the Trash.");
+                    return Task::none();
+                }
+                let dest = self.dir.clone();
+                if cut {
+                    // A cut is used up by its paste.
+                    keep_clipboard("");
+                    Task::batch([self.run_job(Job::Move { sources: paths, dest }, Direction::Do), iced::clipboard::write(String::new())])
+                } else {
+                    self.run_job(Job::Copy { sources: paths, dest }, Direction::Do)
+                }
+            }
+            Action::Trash => {
+                let paths = self.selected_paths();
+                if paths.is_empty() {
+                    return Task::none();
+                }
+                if self.in_trash() {
+                    return self.act(Action::Delete);
+                }
+                self.run_job(Job::Trash(paths), Direction::Do)
+            }
+            Action::Delete => {
+                let paths = self.selected_paths();
+                if !paths.is_empty() {
+                    self.confirm = Some(Confirm::Delete(paths));
+                }
+                Task::none()
+            }
+            Action::Restore => {
+                let paths = self.selected_paths();
+                if paths.is_empty() || !self.in_trash() {
+                    return Task::none();
+                }
+                self.run_job(Job::Restore(paths), Direction::Do)
+            }
+            Action::EmptyTrash => {
+                let items = trash::home_items();
+                if items.is_empty() {
+                    self.notice("The Trash is already empty.");
+                } else {
+                    self.confirm = Some(Confirm::EmptyTrash(items));
+                }
+                Task::none()
+            }
+            Action::Confirm(yes) => match self.confirm.take() {
+                Some(Confirm::Delete(paths) | Confirm::EmptyTrash(paths)) if yes => self.run_job(Job::Delete(paths), Direction::Do),
+                _ => Task::none(),
+            },
+            Action::Undo => match self.undo.pop() {
+                Some(record) => self.run_job(Job::Reverse(record), Direction::Undo),
+                None => {
+                    self.notice("There's nothing to undo.");
+                    Task::none()
+                }
+            },
+            Action::Redo => match self.redo.pop() {
+                Some(record) => self.run_job(Job::Reverse(record), Direction::Redo),
+                None => {
+                    self.notice("There's nothing to redo.");
+                    Task::none()
+                }
+            },
+            Action::Op(event) => self.op_event(event),
+            Action::CancelOp(id) => {
+                if let Some(r) = self.running.iter().find(|r| r.id == id) {
+                    r.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                Task::none()
+            }
+            Action::ConflictAnswer(answer) => {
+                if let Some(prompt) = self.conflict.take() {
+                    let answer = match answer {
+                        Answer::Rename(_) => Answer::Rename(prompt.name.clone()),
+                        other => other,
+                    };
+                    let _ = prompt.reply.0.send((answer, prompt.all));
+                }
+                Task::none()
+            }
+            Action::ConflictName(v) => {
+                if let Some(p) = &mut self.conflict {
+                    p.name = v;
+                }
+                Task::none()
+            }
+            Action::ConflictAll(on) => {
+                if let Some(p) = &mut self.conflict {
+                    p.all = on;
+                }
+                Task::none()
+            }
+            Action::Context(item) => {
+                self.menu = None;
+                match item {
+                    Some(i) => {
+                        if !self.selected.get(i).copied().unwrap_or(false) {
+                            let _ = self.select_index(i);
+                        }
+                    }
+                    None => {
+                        for s in &mut self.selected {
+                            *s = false;
+                        }
+                    }
+                }
+                self.context = Some((item, self.cursor));
+                Task::none()
+            }
+            Action::CloseContext => {
+                self.context = None;
+                Task::none()
+            }
+            Action::Properties => {
+                let path = self.selected_paths().first().cloned().unwrap_or_else(|| self.dir.clone());
+                self.properties = Some(Properties { path: path.clone(), total: None });
+                if path.is_dir() {
+                    let (tx, rx) = iced::futures::channel::oneshot::channel();
+                    let p = path.clone();
+                    std::thread::spawn(move || {
+                        let mut items = 0u64;
+                        let mut bytes = 0u64;
+                        fn walk(dir: &Path, items: &mut u64, bytes: &mut u64) {
+                            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                                *items += 1;
+                                match e.metadata() {
+                                    Ok(m) if m.is_dir() && !e.file_type().map(|t| t.is_symlink()).unwrap_or(false) => walk(&e.path(), items, bytes),
+                                    Ok(m) => *bytes += m.len(),
+                                    Err(_) => {}
+                                }
+                            }
+                        }
+                        walk(&p, &mut items, &mut bytes);
+                        let _ = tx.send((p, items, bytes));
+                    });
+                    return Task::perform(async move { rx.await.ok() }, |r| match r {
+                        Some((p, i, b)) => Message::Act(Action::PropertiesTotal(p, i, b)),
+                        None => Message::Act(Action::CloseContext),
+                    });
+                }
+                Task::none()
+            }
+            Action::PropertiesTotal(path, items, bytes) => {
+                if let Some(p) = &mut self.properties {
+                    if p.path == path {
+                        p.total = Some((items, bytes));
+                    }
+                }
+                Task::none()
+            }
+            Action::CloseProperties => {
+                self.properties = None;
+                Task::none()
+            }
+        }
+    }
+
+    fn op_event(&mut self, event: ops::Event) -> Task<Message> {
+        match event {
+            ops::Event::Progress { id, done, total, now } => {
+                if let Some(r) = self.running.iter_mut().find(|r| r.id == id) {
+                    r.done = done;
+                    r.total = total;
+                    r.now = now;
+                }
+                Task::none()
+            }
+            ops::Event::Ask { conflict, reply, .. } => {
+                let name = conflict.suggestion.clone();
+                self.conflict = Some(ConflictPrompt { conflict, reply, name, all: false });
+                Task::none()
+            }
+            ops::Event::Finished { id, record, errors, cancelled, .. } => {
+                let direction = self.directions.remove(&id).unwrap_or(Direction::Do);
+                let title = self.running.iter().find(|r| r.id == id).map(|r| r.title.clone()).unwrap_or_default();
+                self.running.retain(|r| r.id != id);
+                if let Some(record) = record {
+                    self.remember(record, direction);
+                }
+                tracing::info!(target: "files::ops", id, title = %title, errors = errors.len(), cancelled, "operation finished");
+                if let Some(first) = errors.first() {
+                    let more = if errors.len() > 1 { format!(" (and {} more problems)", errors.len() - 1) } else { String::new() };
+                    self.notice(format!("{first}{more}"));
+                } else if cancelled {
+                    self.notice(format!("{title} was cancelled."));
+                }
+                self.reload()
+            }
+        }
+    }
+}
+
+/// The folder an item's Properties call its "volume": the mount point.
+pub fn mount_point(path: &Path) -> String {
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    mounts
+        .lines()
+        .filter_map(|l| l.split_whitespace().nth(1))
+        .map(|m| m.replace("\\040", " "))
+        .filter(|m| canonical.starts_with(m))
+        .max_by_key(|m| m.len())
+        .unwrap_or_else(|| "/".into())
+}
+
+/// For the Properties window: "12 items, totalling 4.2 MB".
+pub fn totals(items: u64, bytes: u64) -> String {
+    format!("{} item{}, totalling {}", items, if items == 1 { "" } else { "s" }, folder::size_text(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_round_trip() {
+        let here = std::env::temp_dir();
+        let text = clipboard_text(true, std::slice::from_ref(&here));
+        assert!(text.starts_with("x-special/nautilus-clipboard\ncut\nfile://"));
+        assert_eq!(parse_clipboard(&text), Some((true, vec![here.clone()])));
+        assert_eq!(parse_clipboard(&here.display().to_string()), Some((false, vec![here])));
+        assert_eq!(parse_clipboard("hello there"), None);
+    }
+}

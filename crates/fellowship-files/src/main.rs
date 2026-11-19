@@ -7,15 +7,20 @@
 //!
 //! `fellowship-files [FOLDER | file:///…]` opens a window on a folder.
 
+mod actions;
+mod dialogs;
+mod dnd;
 mod folder;
 mod icons;
 mod md5;
 mod menus;
 mod mime;
+mod ops;
 mod places;
 mod prefs;
 mod style;
 mod thumbs;
+mod trash;
 mod view;
 
 use std::path::{Path, PathBuf};
@@ -26,6 +31,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::{Size, Subscription, Task, Theme};
+use actions::Action;
 use prefs::{FolderPrefs, Prefs, ViewKind, ZOOMS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +84,11 @@ pub enum Message {
     NewWindow,
     Close,
     About,
+    Act(actions::Action),
+    CursorAt(iced::Point),
+    /// Escape that a text field kept for itself (renaming).
+    EscapeCaptured,
+    Dnd(dnd::Dnd),
 }
 
 pub struct Files {
@@ -99,6 +110,7 @@ pub struct Files {
     typeahead: (String, Instant),
     modifiers: Modifiers,
     pub width: f32,
+    pub height: f32,
     /// Where the view is scrolled to, and how tall it is: only the rows in
     /// sight are drawn.
     pub scroll_y: f32,
@@ -119,6 +131,23 @@ pub struct Files {
     /// The pictures last asked for, so the queue only changes when the view
     /// does.
     wanted: Vec<PathBuf>,
+    // Milestone 2: operations, undo, prompts.
+    ops_id: u64,
+    pub running: Vec<ops::Running>,
+    directions: std::collections::HashMap<u64, actions::Direction>,
+    pub undo: Vec<ops::Record>,
+    pub redo: Vec<ops::Record>,
+    pub conflict: Option<actions::ConflictPrompt>,
+    pub confirm: Option<actions::Confirm>,
+    pub renaming: Option<(PathBuf, String)>,
+    pub context: Option<(Option<usize>, iced::Point)>,
+    pub cursor: iced::Point,
+    pub properties: Option<actions::Properties>,
+    pub drag: Option<dnd::Drag>,
+    pub drop_ask: Option<dnd::Ask>,
+    /// The item and the place under the pointer, for drops.
+    pub over: Option<usize>,
+    pub over_place: Option<PathBuf>,
 }
 
 pub enum Thumb {
@@ -175,6 +204,7 @@ impl Files {
             typeahead: (String::new(), Instant::now()),
             modifiers: Modifiers::default(),
             width: 1100.0,
+            height: 720.0,
             scroll_y: 0.0,
             generation: Arc::new(AtomicU64::new(0)),
             shown_at: Instant::now(),
@@ -188,6 +218,21 @@ impl Files {
             thumbs: std::collections::HashMap::new(),
             thumb_order: std::collections::VecDeque::new(),
             wanted: Vec::new(),
+            ops_id: 0,
+            running: Vec::new(),
+            directions: std::collections::HashMap::new(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            conflict: None,
+            confirm: None,
+            renaming: None,
+            context: None,
+            cursor: iced::Point::ORIGIN,
+            properties: None,
+            drag: None,
+            drop_ask: None,
+            over: None,
+            over_place: None,
         };
         files.load(start_dir());
         let count = files.start_counting();
@@ -301,7 +346,7 @@ impl Files {
         (((self.width - pane - 24.0) / view::cell_width(self.folder.zoom)).floor() as usize).max(1)
     }
 
-    fn select_only(&mut self, i: usize) -> Task<Message> {
+    pub fn select_index(&mut self, i: usize) -> Task<Message> {
         for s in &mut self.selected {
             *s = false;
         }
@@ -375,9 +420,32 @@ impl Files {
             }
             return Task::none();
         }
+        let dialog = self.confirm.is_some() || self.conflict.is_some() || self.properties.is_some();
+        if dialog && key != Key::Named(Named::Escape) {
+            if key == Key::Named(Named::Enter) && self.confirm.is_some() {
+                return self.update(Message::Act(Action::Confirm(true)));
+            }
+            // Enter takes the conflict dialog's main answer: Merge for
+            // folders, Replace for files.
+            if key == Key::Named(Named::Enter) {
+                if let Some(p) = &self.conflict {
+                    let answer = if p.conflict.both_folders { ops::Answer::Merge } else { ops::Answer::Replace };
+                    return self.update(Message::Act(Action::ConflictAnswer(answer)));
+                }
+            }
+            return Task::none();
+        }
+        if self.context.is_some() && key != Key::Named(Named::Escape) {
+            self.context = None;
+        }
         let n = self.visible.len();
         let current = self.anchor.unwrap_or(0);
         let msg = match key.as_ref() {
+            Key::Named(Named::Escape) if self.context.is_some() => Some(Message::Act(Action::CloseContext)),
+            Key::Named(Named::Escape) if self.confirm.is_some() => Some(Message::Act(Action::Confirm(false))),
+            Key::Named(Named::Escape) if self.conflict.is_some() => Some(Message::Act(Action::ConflictAnswer(ops::Answer::Cancel))),
+            Key::Named(Named::Escape) if self.properties.is_some() => Some(Message::Act(Action::CloseProperties)),
+            Key::Named(Named::Escape) if self.renaming.is_some() => Some(Message::Act(Action::RenameCancel)),
             Key::Named(Named::Escape) if self.location.is_some() => Some(Message::LocationCancel),
             Key::Named(Named::Escape) => Some(Message::ClearSelection),
             Key::Named(Named::ArrowLeft) if alt => Some(Message::Back),
@@ -386,7 +454,7 @@ impl Files {
             Key::Named(Named::ArrowDown) if alt => Some(Message::OpenSelection),
             Key::Named(Named::Home) if alt => Some(Message::Home),
             Key::Named(Named::Backspace) => Some(Message::Up),
-            Key::Named(Named::Enter) => Some(Message::OpenSelection),
+            Key::Named(Named::Enter) if !alt => Some(Message::OpenSelection),
             Key::Named(Named::F5) => Some(Message::Reload),
             Key::Named(Named::F9) => Some(Message::ToggleSidePane),
             Key::Character("l") if ctrl => Some(Message::LocationOpen(self.dir.display().to_string())),
@@ -403,8 +471,20 @@ impl Files {
             Key::Character("w" | "q") if ctrl => Some(Message::Close),
             Key::Character("d") if ctrl => Some(Message::Waiting(menus::NO_BOOKMARKS)),
             Key::Character("f") if ctrl => Some(Message::Waiting("Search comes with milestone 4.")),
-            Key::Named(Named::F2) => Some(Message::Waiting("Renaming comes with milestone 2.")),
-            Key::Named(Named::Delete) => Some(Message::Waiting("Moving to the Trash comes with milestone 2.")),
+            Key::Named(Named::F2) => Some(Message::Act(Action::StartRename)),
+            // The keyboard's way to the right-click menu.
+            Key::Named(Named::F10) if shift => Some(Message::Act(Action::Context(self.selected.iter().position(|s| *s)))),
+            Key::Named(Named::ContextMenu) => Some(Message::Act(Action::Context(self.selected.iter().position(|s| *s)))),
+            Key::Named(Named::Delete) if shift => Some(Message::Act(Action::Delete)),
+            Key::Named(Named::Delete) => Some(Message::Act(Action::Trash)),
+            Key::Named(Named::Enter) if alt => Some(Message::Act(Action::Properties)),
+            Key::Character("c") if ctrl => Some(Message::Act(Action::Copy)),
+            Key::Character("x") if ctrl => Some(Message::Act(Action::Cut)),
+            Key::Character("v") if ctrl => Some(Message::Act(Action::Paste)),
+            Key::Character("z" | "Z") if ctrl && shift => Some(Message::Act(Action::Redo)),
+            Key::Character("y") if ctrl => Some(Message::Act(Action::Redo)),
+            Key::Character("z") if ctrl => Some(Message::Act(Action::Undo)),
+            Key::Character("n" | "N") if ctrl && shift => Some(Message::Act(Action::NewFolder)),
             Key::Named(Named::ArrowRight | Named::ArrowLeft | Named::ArrowDown | Named::ArrowUp | Named::Home | Named::End
                 | Named::PageDown | Named::PageUp) if n > 0 => {
                 let cols = if self.folder.view == ViewKind::Icons { self.columns() } else { 1 };
@@ -424,7 +504,7 @@ impl Files {
                     Key::Named(Named::Home) => 0,
                     _ => current,
                 };
-                return self.select_only(next);
+                return self.select_index(next);
             }
             _ => None,
         };
@@ -443,7 +523,7 @@ impl Files {
         self.typeahead.1 = Instant::now();
         let wanted = self.typeahead.0.to_lowercase();
         match self.visible.iter().position(|e| e.name.to_lowercase().starts_with(&wanted)) {
-            Some(i) => self.select_only(i),
+            Some(i) => self.select_index(i),
             None => Task::none(),
         }
     }
@@ -534,7 +614,7 @@ impl Files {
                     let task = self.go(parent);
                     // Old Nautilus selects the folder you came up from.
                     match came_from.and_then(|n| self.visible.iter().position(|e| e.name == n)) {
-                        Some(i) => self.select_only(i),
+                        Some(i) => self.select_index(i),
                         None => task,
                     }
                 }
@@ -544,6 +624,14 @@ impl Files {
             Message::Reload => self.reload(),
             Message::Select(i) => {
                 if i >= self.selected.len() {
+                    return Task::none();
+                }
+                // Pressing on an already-selected item keeps the selection,
+                // so all of it can be dragged.
+                if self.selected[i] && !self.modifiers.control() && !self.modifiers.shift() {
+                    let several = self.selected.iter().filter(|s| **s).count() > 1;
+                    self.press(i, several);
+                    self.anchor = Some(i);
                     return Task::none();
                 }
                 if self.modifiers.control() {
@@ -562,6 +650,7 @@ impl Files {
                     self.selected[i] = true;
                     self.anchor = Some(i);
                 }
+                self.press(i, false);
                 Task::none()
             }
             Message::Open(i) => self.open(i),
@@ -669,6 +758,7 @@ impl Files {
             }
             Message::Pick(inner) => {
                 self.menu = None;
+                self.context = None;
                 self.update(*inner)
             }
             Message::Waiting(why) => {
@@ -747,6 +837,7 @@ impl Files {
             }
             Message::Resized(size) => {
                 self.width = size.width;
+                self.height = size.height;
                 Task::none()
             }
             Message::NewWindow => {
@@ -758,6 +849,22 @@ impl Files {
                 Task::none()
             }
             Message::Close => iced::exit(),
+            Message::Act(action) => self.act(action),
+            Message::CursorAt(p) => {
+                self.cursor = p;
+                self.moved();
+                Task::none()
+            }
+            Message::Dnd(event) => self.dnd(event),
+            Message::EscapeCaptured => {
+                if self.renaming.is_some() {
+                    self.renaming = None;
+                }
+                if self.location.is_some() {
+                    self.location = None;
+                }
+                Task::none()
+            }
             Message::About => {
                 self.notice(format!("Strider {}, the FellowshipOS file manager: old Nautilus's way of working, rebuilt.", env!("CARGO_PKG_VERSION")));
                 Task::none()
@@ -772,6 +879,18 @@ impl Files {
     fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
             keyboard::listen().map(Message::Key),
+            iced::event::listen_with(|event, status, _| match event {
+                iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => Some(Message::CursorAt(position)),
+                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left | iced::mouse::Button::Middle)) => {
+                    Some(Message::Dnd(dnd::Dnd::Released))
+                }
+                iced::Event::Keyboard(keyboard::Event::KeyPressed { key: Key::Named(Named::Escape), .. })
+                    if status == iced::event::Status::Captured =>
+                {
+                    Some(Message::EscapeCaptured)
+                }
+                _ => None,
+            }),
             iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::Tick),
             iced::window::resize_events().map(|(_, size)| Message::Resized(size)),
         ])

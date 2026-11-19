@@ -167,3 +167,29 @@ pub fn status_bar(_: &Theme) -> container::Style {
         ..Default::default()
     }
 }
+
+/// The dimmed window behind a dialog.
+pub fn scrim(_: &Theme) -> container::Style {
+    container::Style { background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.45))), ..Default::default() }
+}
+
+pub fn tab(on: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_| {
+        let p = colours();
+        container::Style {
+            background: on.then(|| Background::Color(mix(c(p.raised), c(p.accent), 0.2))),
+            border: Border { color: if on { c(p.accent) } else { c(p.border) }, width: 1.0, radius: 6.0.into() },
+            ..Default::default()
+        }
+    }
+}
+
+/// A folder a drop would land in.
+pub fn drop_target(_: &Theme) -> container::Style {
+    let p = colours();
+    container::Style {
+        background: Some(Background::Color(mix(c(p.bg), c(p.accent), 0.4))),
+        border: Border { color: c(p.accent), width: 2.0, radius: 6.0.into() },
+        ..Default::default()
+    }
+}

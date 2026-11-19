@@ -4,6 +4,7 @@
 
 use crate::folder::SortKey;
 use crate::prefs::ViewKind;
+use crate::actions::Action;
 use crate::{Files, MenuId, Message};
 
 pub struct Item {
@@ -39,6 +40,49 @@ impl Item {
     }
 }
 
+fn act(label: impl Into<String>, shortcut: &'static str, action: Action) -> Item {
+    item(label, shortcut, Message::Act(action))
+}
+
+/// "Undo Rename", "Redo Move to Trash", or just "Undo".
+fn undo_label(verb: &str, record: Option<&crate::ops::Record>) -> String {
+    match record {
+        Some(r) => format!("{verb} {}", r.label()),
+        None => verb.to_string(),
+    }
+}
+
+/// The right-click menu: for an item (and whatever else is selected with
+/// it), or for empty space in the folder.
+pub fn context(s: &Files, on_item: bool) -> Vec<Item> {
+    let trash = s.in_trash();
+    match (on_item, trash) {
+        (true, false) => vec![
+            item("Open", "Enter", Message::OpenSelection),
+            waiting("Open With", "", M3),
+            act("Cut", "Ctrl+X", Action::Cut).rule(),
+            act("Copy", "Ctrl+C", Action::Copy),
+            act("Rename…", "F2", Action::StartRename).rule(),
+            act("Move to Trash", "Delete", Action::Trash),
+            act("Properties", "Alt+Enter", Action::Properties).rule(),
+        ],
+        (true, true) => vec![
+            act("Restore", "", Action::Restore),
+            act("Delete Permanently", "Shift+Delete", Action::Delete),
+            act("Properties", "Alt+Enter", Action::Properties).rule(),
+        ],
+        (false, false) => vec![
+            act("Create Folder", "Shift+Ctrl+N", Action::NewFolder),
+            act("Paste", "Ctrl+V", Action::Paste),
+            item("Select All", "Ctrl+A", Message::SelectAll).rule(),
+            item("Show Hidden Files", "Ctrl+H", Message::ToggleHidden).check(s.prefs.show_hidden),
+            act(undo_label("Undo", s.undo.last()), "Ctrl+Z", Action::Undo).enabled(!s.undo.is_empty()).rule(),
+            act("Properties", "Alt+Enter", Action::Properties).rule(),
+        ],
+        (false, true) => vec![act("Empty Trash", "", Action::EmptyTrash), item("Select All", "Ctrl+A", Message::SelectAll)],
+    }
+}
+
 pub const TITLES: [(MenuId, &str); 6] = [
     (MenuId::File, "File"),
     (MenuId::Edit, "Edit"),
@@ -54,7 +98,6 @@ pub fn title_width(label: &str) -> f32 {
 }
 
 pub const NO_BOOKMARKS: &str = "Bookmarks aren\u{2019}t available yet.";
-const M2: &str = "This comes with milestone 2: moving, copying and deleting.";
 const M3: &str = "This comes with milestone 3: drives and the network.";
 const M4: &str = "This comes with milestone 4.";
 
@@ -62,23 +105,33 @@ pub fn items(id: MenuId, s: &Files) -> Vec<Item> {
     let any = s.selected.iter().any(|x| *x);
     let f = &s.folder;
     match id {
-        MenuId::File => vec![
-            item("New Window", "Ctrl+N", Message::NewWindow),
-            waiting("Create Folder", "Shift+Ctrl+N", M2),
-            item("Open", "Enter", Message::OpenSelection).enabled(any).rule(),
-            waiting("Open With", "", M3),
-            item("Open Location…", "Ctrl+L", Message::LocationOpen(s.dir.display().to_string())),
-            waiting("Properties", "Alt+Enter", M2).rule(),
-            item("Close", "Ctrl+W", Message::Close).rule(),
-        ],
+        MenuId::File => {
+            let mut v = vec![
+                item("New Window", "Ctrl+N", Message::NewWindow),
+                act("Create Folder", "Shift+Ctrl+N", Action::NewFolder).enabled(!s.in_trash()),
+                item("Open", "Enter", Message::OpenSelection).enabled(any).rule(),
+                waiting("Open With", "", M3),
+                item("Open Location…", "Ctrl+L", Message::LocationOpen(s.dir.display().to_string())),
+                act("Properties", "Alt+Enter", Action::Properties).rule(),
+            ];
+            if s.in_trash() {
+                v.push(act("Restore", "", Action::Restore).enabled(any).rule());
+                v.push(act("Empty Trash", "", Action::EmptyTrash));
+            }
+            v.push(item("Close", "Ctrl+W", Message::Close).rule());
+            v
+        }
         MenuId::Edit => vec![
-            waiting("Cut", "Ctrl+X", M2),
-            waiting("Copy", "Ctrl+C", M2),
-            waiting("Paste", "Ctrl+V", M2),
+            act(undo_label("Undo", s.undo.last()), "Ctrl+Z", Action::Undo).enabled(!s.undo.is_empty()),
+            act(undo_label("Redo", s.redo.last()), "Shift+Ctrl+Z", Action::Redo).enabled(!s.redo.is_empty()),
+            act("Cut", "Ctrl+X", Action::Cut).enabled(any && !s.in_trash()).rule(),
+            act("Copy", "Ctrl+C", Action::Copy).enabled(any),
+            act("Paste", "Ctrl+V", Action::Paste).enabled(!s.in_trash()),
             item("Select All", "Ctrl+A", Message::SelectAll).rule(),
             item("Invert Selection", "Shift+Ctrl+I", Message::InvertSelection),
-            waiting("Rename…", "F2", M2).rule(),
-            waiting("Move to Trash", "Delete", M2),
+            act("Rename…", "F2", Action::StartRename).enabled(any && !s.in_trash()).rule(),
+            act("Move to Trash", "Delete", Action::Trash).enabled(any && !s.in_trash()),
+            act("Delete Permanently", "Shift+Delete", Action::Delete).enabled(any),
             waiting("Preferences", "", M4).rule(),
         ],
         MenuId::View => vec![
