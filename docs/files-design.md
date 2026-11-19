@@ -170,7 +170,8 @@ Known limits:
 ## Chris's answers (2026-11-18)
 
 - **Toolbar icons**: keep the matching gold line icons in
-  `assets/icons/files/`.
+  `assets/icons/files/`, **gold in every theme** like the folders and the
+  dock's tree (unavailable buttons stay greyed).
 - **Folders**: one Fellowship folder design throughout (views, path bar,
   Places), in `assets/icons/files/folder.svg`, **gold in every theme**,
   like the tree on the dock. Files keep the icon theme's type icons; Trash keeps its trash can.

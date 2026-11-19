@@ -24,6 +24,10 @@ line_icons!(
     "view-icons", "view-list", "location", "chevron-down", "chevron-right",
 );
 
+/// The Fellowship gold the toolbar, the folders and the dock's tree share in
+/// every theme (Chris, 2026-11-18).
+pub const GOLD: fellowship_theme::Rgb = fellowship_theme::Rgb(0xD4, 0xAE, 0x5D);
+
 /// A toolbar icon in a colour.
 pub fn line<'a, M: 'a>(name: &str, size: f32, colour: fellowship_theme::Rgb) -> Element<'a, M> {
     let body = source(name).replace("#D4AE5D", &colour.hex());

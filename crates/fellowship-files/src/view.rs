@@ -90,7 +90,7 @@ fn menu_bar(s: &Files) -> Element<'_, Message> {
 
 fn tool<'a>(icon: &str, label: &'a str, on_press: Option<Message>, looks_enabled: bool) -> Element<'a, Message> {
     let p = style::colours();
-    let colour = if looks_enabled { p.accent } else { p.muted };
+    let colour = if looks_enabled { icons::GOLD } else { p.muted };
     let body = column![icons::line(icon, 22.0, colour), text(label).size(12)].spacing(3).align_x(Alignment::Center);
     button(body)
         .padding([5, 10])
@@ -137,8 +137,7 @@ fn crumbs(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn location_bar(s: &Files) -> Element<'_, Message> {
-    let p = style::colours();
-    let toggle = button(icons::line("location", 18.0, p.text))
+    let toggle = button(icons::line("location", 18.0, icons::GOLD))
         .padding(6)
         .style(style::bar_button(s.location.is_some()))
         .on_press(match s.location {
@@ -176,14 +175,14 @@ fn location_bar(s: &Files) -> Element<'_, Message> {
     };
     let f = &s.folder;
     let zoom = row![
-        button(icons::line("zoom-out", 18.0, p.text)).padding(5).style(style::bar_button(false)).on_press_maybe((f.zoom > 0).then_some(Message::ZoomOut)),
+        button(icons::line("zoom-out", 18.0, icons::GOLD)).padding(5).style(style::bar_button(false)).on_press_maybe((f.zoom > 0).then_some(Message::ZoomOut)),
         button(text(format!("{}%", ZOOMS[f.zoom].0)).size(13)).padding([4, 6]).style(style::bar_button(false)).on_press(Message::ZoomNormal),
-        button(icons::line("zoom-in", 18.0, p.text)).padding(5).style(style::bar_button(false)).on_press_maybe((f.zoom + 1 < ZOOMS.len()).then_some(Message::ZoomIn)),
+        button(icons::line("zoom-in", 18.0, icons::GOLD)).padding(5).style(style::bar_button(false)).on_press_maybe((f.zoom + 1 < ZOOMS.len()).then_some(Message::ZoomIn)),
     ]
     .align_y(Alignment::Center);
     let views = row![
-        button(icons::line("view-icons", 18.0, p.text)).padding(5).style(style::bar_button(f.view == ViewKind::Icons)).on_press(Message::SetView(ViewKind::Icons)),
-        button(icons::line("view-list", 18.0, p.text)).padding(5).style(style::bar_button(f.view == ViewKind::List)).on_press(Message::SetView(ViewKind::List)),
+        button(icons::line("view-icons", 18.0, icons::GOLD)).padding(5).style(style::bar_button(f.view == ViewKind::Icons)).on_press(Message::SetView(ViewKind::Icons)),
+        button(icons::line("view-list", 18.0, icons::GOLD)).padding(5).style(style::bar_button(f.view == ViewKind::List)).on_press(Message::SetView(ViewKind::List)),
     ]
     .spacing(2);
     container(row![toggle, place, zoom, views].spacing(10).align_y(Alignment::Center)).padding([6, 10]).width(Length::Fill).style(style::chrome).into()
