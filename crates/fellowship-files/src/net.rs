@@ -523,7 +523,9 @@ impl Files {
                     domain: ask.domain.clone(),
                     password: String::new(),
                     anonymous: false,
-                    remember: false,
+                    // Chris asked for remembering for the session (2026-11-19);
+                    // forgetting at once made every share ask again.
+                    remember: true,
                     ask,
                 });
                 iced::widget::operation::focus(PASSWORD_ID)

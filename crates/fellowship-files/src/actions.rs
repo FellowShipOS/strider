@@ -57,6 +57,10 @@ pub enum Action {
     OpenWithCancel,
     /// From Properties' Open With tab: this app opens the type from now on.
     SetDefaultApp(String),
+    /// Right-click on a place or bookmark in the side pane.
+    PlaceMenu(PathBuf, bool),
+    /// Properties of a folder named outright (a place in the side pane).
+    PropertiesOf(PathBuf),
     ExtractHere,
     CompressOpen,
     CompressName(String),
@@ -492,10 +496,20 @@ impl Files {
             }
             Action::CloseContext => {
                 self.context = None;
+                self.place_menu = None;
+                Task::none()
+            }
+            Action::PlaceMenu(path, mark) => {
+                self.menu = None;
+                self.context = None;
+                self.place_menu = Some((path, mark, self.cursor));
                 Task::none()
             }
             Action::Properties => {
                 let path = self.selected_paths().first().cloned().unwrap_or_else(|| self.dir.clone());
+                self.act(Action::PropertiesOf(path))
+            }
+            Action::PropertiesOf(path) => {
                 let file_access = match perms::facts(&path) {
                     Some(f) if f.folder => perms::Class::ALL.map(|c| perms::Access::of(perms::class_bits(f.mode, c) & 6, false)),
                     _ => [None; 3],

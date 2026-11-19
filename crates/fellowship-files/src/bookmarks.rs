@@ -148,6 +148,8 @@ pub enum Mark {
     Remove,
     /// Move the chosen bookmark up (true) or down.
     Move(bool),
+    /// Remove the bookmark for this place (the side pane's right-click).
+    RemovePlace(PathBuf),
     Close,
 }
 
@@ -337,6 +339,15 @@ impl crate::Files {
                 self.change_bookmarks(list, "Move Bookmark");
                 if let Some(ed) = &mut self.marks {
                     ed.pick(j);
+                }
+                iced::Task::none()
+            }
+            Mark::RemovePlace(place) => {
+                let mut list = load();
+                let before = list.len();
+                list.retain(|b| b.place() != place && !same(&b.uri, &place.to_string_lossy()));
+                if list.len() != before && self.change_bookmarks(list, "Remove Bookmark") {
+                    self.notice("Bookmark removed. Ctrl+Z puts it back.");
                 }
                 iced::Task::none()
             }

@@ -194,6 +194,9 @@ pub struct Files {
     pub search: Option<search::Search>,
     pub place_props: Option<placeprops::PlaceProps>,
     pub compress: Option<archive::CompressForm>,
+    /// The side pane's right-click menu: the place, whether it's a
+    /// bookmark, and where.
+    pub place_menu: Option<(PathBuf, bool, iced::Point)>,
     /// When Network asked GIO for other computers, until it answers.
     pub network_asked: Option<Instant>,
 }
@@ -302,6 +305,7 @@ impl Files {
             search: None,
             place_props: None,
             compress: None,
+            place_menu: None,
             network_asked: None,
         };
         let start = start_dir();
@@ -610,6 +614,11 @@ impl Files {
                 return self.update(Message::Act(Action::OpenWithChosen));
             }
         }
+        // Tab and Shift+Tab move between a dialog's fields (iced's text
+        // fields leave Tab alone, so it arrives here).
+        if key == Key::Named(Named::Tab) && !ctrl && !alt {
+            return if shift { iced::widget::operation::focus_previous() } else { iced::widget::operation::focus_next() };
+        }
         let dialog = self.confirm.is_some() || self.conflict.is_some() || self.properties.is_some() || self.password.is_some() || self.question.is_some() || self.connect.is_some() || self.open_with.is_some() || self.marks.is_some() || self.place_props.is_some() || self.compress.is_some();
         if dialog && key != Key::Named(Named::Escape) {
             if key == Key::Named(Named::Enter) && self.confirm.is_some() {
@@ -625,13 +634,14 @@ impl Files {
             }
             return Task::none();
         }
-        if self.context.is_some() && key != Key::Named(Named::Escape) {
+        if (self.context.is_some() || self.place_menu.is_some()) && key != Key::Named(Named::Escape) {
             self.context = None;
+            self.place_menu = None;
         }
         let n = self.visible.len();
         let current = self.anchor.unwrap_or(0);
         let msg = match key.as_ref() {
-            Key::Named(Named::Escape) if self.context.is_some() => Some(Message::Act(Action::CloseContext)),
+            Key::Named(Named::Escape) if self.context.is_some() || self.place_menu.is_some() => Some(Message::Act(Action::CloseContext)),
             Key::Named(Named::Escape) if self.confirm.is_some() => Some(Message::Act(Action::Confirm(false))),
             Key::Named(Named::Escape) if self.conflict.is_some() => Some(Message::Act(Action::ConflictAnswer(ops::Answer::Cancel))),
             Key::Named(Named::Escape) if self.properties.is_some() => Some(Message::Act(Action::CloseProperties)),
@@ -948,6 +958,7 @@ impl Files {
             Message::Pick(inner) => {
                 self.menu = None;
                 self.context = None;
+                self.place_menu = None;
                 self.place_props = None;
                 self.update(*inner)
             }

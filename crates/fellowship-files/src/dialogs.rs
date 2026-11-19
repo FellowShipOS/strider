@@ -44,6 +44,19 @@ pub fn context_menu(s: &Files) -> Option<Element<'_, Message>> {
     Some(stack![closer, column![space().height(y), row![space().width(x), menu_list(items)]]].into())
 }
 
+/// The side pane's right-click menu, where the pointer was.
+pub fn place_menu(s: &Files) -> Option<Element<'_, Message>> {
+    let (path, mark, at) = s.place_menu.as_ref()?;
+    let items = menus::place_menu(s, path, *mark);
+    let height = items.len() as f32 * 31.0 + items.iter().filter(|i| i.rule_before).count() as f32 * 9.0 + 12.0;
+    let x = at.x.min(s.width - 310.0).max(0.0);
+    let y = at.y.min(s.height - height - 8.0).max(0.0);
+    let closer = mouse_area(space().width(Length::Fill).height(Length::Fill))
+        .on_press(Message::Act(Action::CloseContext))
+        .on_right_press(Message::Act(Action::CloseContext));
+    Some(stack![closer, column![space().height(y), row![space().width(x), menu_list(items)]]].into())
+}
+
 fn primary<'a>(label: &'a str, msg: Message) -> Element<'a, Message> {
     button(text(label).size(14)).padding([7, 16]).style(style::crumb(true)).on_press(msg).into()
 }

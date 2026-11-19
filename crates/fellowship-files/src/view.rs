@@ -266,7 +266,7 @@ fn location_bar(s: &Files) -> Element<'_, Message> {
 }
 
 fn side_pane<'a>(s: &'a Files) -> Element<'a, Message> {
-    let item = |p: &'a places::Place| -> Element<'a, Message> {
+    let item = |p: &'a places::Place, mark: bool| -> Element<'a, Message> {
         let selected = p.path.as_deref() == Some(s.dir.as_path());
         let msg = match (&p.path, p.waiting) {
             (Some(path), None) => Message::Go(path.clone()),
@@ -274,7 +274,7 @@ fn side_pane<'a>(s: &'a Files) -> Element<'a, Message> {
             _ => Message::Waiting("Not available."),
         };
         let label = if p.waiting.is_some() { text(p.label.clone()).size(14).style(style::muted) } else { text(p.label.clone()).size(14) };
-        let icon = if p.icon == "user-trash" || p.icon == "network-workgroup" {
+        let icon = if p.icon == "user-trash" || p.icon == "network-workgroup" || p.icon == "folder-remote" {
             s.icons.view(&[p.icon.to_string(), "folder-remote".into(), "folder".into()], 18.0)
         } else {
             s.icons.folder(18.0)
@@ -289,13 +289,16 @@ fn side_pane<'a>(s: &'a Files) -> Element<'a, Message> {
             (Some(path), None) => mouse_area(b)
                 .on_enter(Message::Dnd(Dnd::OverPlace(path.clone())))
                 .on_exit(Message::Dnd(Dnd::LeftPlace(path.clone())))
+                .on_right_press(Message::Act(Action::PlaceMenu(path.clone(), mark)))
                 .into(),
+            // A bookmark whose folder is gone can still be removed.
+            (Some(path), Some(_)) if mark => mouse_area(b).on_right_press(Message::Act(Action::PlaceMenu(path.clone(), mark))).into(),
             _ => b.into(),
         }
     };
     let mut list = column![text("Places").size(13).style(style::heading)].spacing(2);
     for p in &s.places.0 {
-        list = list.push(item(p));
+        list = list.push(item(p, false));
     }
     // Drives, as old Nautilus listed them under the places, with Eject.
     let device = |d: &'a crate::gvfs::Device| -> Element<'a, Message> {
@@ -332,7 +335,7 @@ fn side_pane<'a>(s: &'a Files) -> Element<'a, Message> {
     if !s.places.1.is_empty() {
         list = list.push(container(container(space()).height(1).width(Length::Fill).style(style::rule)).padding([6, 4]));
         for p in &s.places.1 {
-            list = list.push(item(p));
+            list = list.push(item(p, true));
         }
     }
     let section = |title: &'static str| container(text(title).size(13).style(style::heading)).padding(iced::Padding { top: 10.0, ..Default::default() });
@@ -666,6 +669,7 @@ fn page(s: &Files) -> Element<'_, Message> {
         dialogs::drag_label(s),
         dialogs::drop_menu(s),
         dialogs::context_menu(s),
+        dialogs::place_menu(s),
         dialogs::properties(s),
         dialogs::confirm(s),
         dialogs::conflict(s),

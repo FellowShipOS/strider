@@ -135,6 +135,25 @@ pub fn context(s: &Files, on_item: bool) -> Vec<Item> {
     }
 }
 
+/// The side pane's right-click menu, for a place or a bookmark, as old
+/// Nautilus had it.
+pub fn place_menu(_s: &Files, path: &std::path::Path, mark: bool) -> Vec<Item> {
+    let p = path.to_path_buf();
+    let mut v = vec![
+        item("Open", "", Message::Go(p.clone())),
+        item("Open in New Tab", "", Message::Tab(crate::tabs::TabMsg::New(Some(p.clone())))),
+        item("Open in New Window", "", Message::OpenInWindow(p.clone())),
+    ];
+    if mark {
+        v.push(item("Remove Bookmark", "", Message::Mark(crate::bookmarks::Mark::RemovePlace(p.clone()))).rule());
+        v.push(item("Edit Bookmarks\u{2026}", "Ctrl+B", Message::Mark(crate::bookmarks::Mark::Edit)));
+    }
+    if !places::is_uri(path) && path.is_dir() {
+        v.push(act("Properties", "", Action::PropertiesOf(p)).rule());
+    }
+    v
+}
+
 pub const TITLES: [(MenuId, &str); 6] = [
     (MenuId::File, "File"),
     (MenuId::Edit, "Edit"),
