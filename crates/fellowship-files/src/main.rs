@@ -968,9 +968,10 @@ impl Files {
             }
             Message::Key(event) => self.key(event),
             Message::Tick => {
-                // Follow the theme, and changes on disk.
+                // Follow the theme and the mode (dark, light, or the day
+                // turning), and changes on disk.
                 let chosen = fellowship_theme::chosen_id();
-                if chosen != self.theme_id {
+                if chosen != self.theme_id || fellowship_theme::mode::now() != fellowship_theme::mode() {
                     self.theme_id = chosen;
                     fellowship_theme::reload();
                 }

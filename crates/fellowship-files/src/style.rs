@@ -1,12 +1,12 @@
 //! The session's theme applied to Files: the shared theme's dark colours,
 //! read again whenever the theme changes, so Files follows a switch live.
 
-use fellowship_theme::{Colours, Mode, Rgb};
+use fellowship_theme::{Colours, Rgb};
 use iced::widget::{button, container, text, text_input};
 use iced::{Background, Border, Color, Shadow, Theme, theme::Palette};
 
 pub fn colours() -> Colours {
-    fellowship_theme::current().0.colours(Mode::Dark)
+    fellowship_theme::colours()
 }
 
 pub fn c(rgb: Rgb) -> Color {
