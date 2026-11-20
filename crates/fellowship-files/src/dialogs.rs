@@ -336,7 +336,7 @@ pub fn password(s: &Files) -> Option<Element<'_, Message>> {
         };
         body = body.push(
             column![
-                radio("Forget password immediately", false, Some(p.remember), |v| Message::Net(Net::PasswordRemember(v))).size(15).text_size(13),
+                radio("Don\u{2019}t remember password", false, Some(p.remember), |v| Message::Net(Net::PasswordRemember(v))).size(15).text_size(13),
                 until_logout,
                 text("\u{25cb}  Remember forever \u{2014} needs the login keyring, which isn\u{2019}t built yet").size(13).style(style::muted),
             ]

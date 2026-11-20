@@ -280,7 +280,7 @@ Known limits of milestone 2:
   port, share, folder, user and domain. It builds the location
   (`smb://HOME;chris@nas.local/Media/`) and opens it.
 - **Questions a mount asks**: the password prompt (connect anonymously or as
-  a user; username, domain, password; forget immediately / remember until
+  a user; username, domain, password; don't remember / remember until
   you log out / remember forever, greyed), and GIO's other questions (a
   server's unknown key, a drive that's busy) with their own choices.
   "Until you log out" keeps the password in `$XDG_RUNTIME_DIR/strider/`,
