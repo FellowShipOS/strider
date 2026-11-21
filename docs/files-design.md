@@ -434,6 +434,10 @@ view.
 - **Toolbar icons**: keep the matching gold line icons in
   `assets/icons/files/`, **gold in every theme** like the folders and the
   dock's tree (unavailable buttons stay greyed).
+  (Changed 2026-11-20: in light mode the toolbar icons use a darker gold,
+  `#8A6A2C`, in all four themes. `#D4AE5D` measured 1.87–1.99:1 on the light
+  toolbars; the darker one is 4.48–4.76:1, and 3.35:1 or more on a hovered
+  button. Dark mode keeps `#D4AE5D`; the folders keep it in both modes.)
 - **Folders**: one Fellowship folder design throughout (views, path bar,
   Places), in `assets/icons/files/folder.svg`, **gold in every theme**,
   like the tree on the dock. Files keep the icon theme's type icons; Trash keeps its trash can.

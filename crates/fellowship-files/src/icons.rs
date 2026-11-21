@@ -28,6 +28,19 @@ line_icons!(
 /// every theme (Chris, 2026-11-18).
 pub const GOLD: fellowship_theme::Rgb = fellowship_theme::Rgb(0xD4, 0xAE, 0x5D);
 
+/// The toolbar's gold on light toolbars, in every theme: GOLD is under 2:1 on
+/// parchment, this is 4.5:1 or more on all four light toolbars and 3.3:1 or
+/// more on a hovered button (Chris, 2026-11-20). The folders keep GOLD.
+pub const LIGHT_GOLD: fellowship_theme::Rgb = fellowship_theme::Rgb(0x8A, 0x6A, 0x2C);
+
+/// The gold for toolbar icons in the session's mode.
+pub fn toolbar_gold() -> fellowship_theme::Rgb {
+    match fellowship_theme::mode() {
+        fellowship_theme::Mode::Light => LIGHT_GOLD,
+        fellowship_theme::Mode::Dark => GOLD,
+    }
+}
+
 /// A toolbar icon in a colour.
 pub fn line<'a, M: 'a>(name: &str, size: f32, colour: fellowship_theme::Rgb) -> Element<'a, M> {
     let body = source(name).replace("#D4AE5D", &colour.hex());
