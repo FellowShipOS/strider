@@ -3,7 +3,8 @@
 **Strider** (named by Chris, 2026-11-18; described as "File Manager") is a
 file manager of FellowshipOS's own, with the feel and above all the
 **behaviour of old (GNOME 2) Nautilus**. Decided by Chris on 2026-11-18.
-Nemo stays in the image until Files can replace it.
+Strider replaced Nemo in the desktop image on 2026-11-22, after Chris
+toured it and approved it.
 
 ## Decisions (Chris, 2026-11-18)
 
@@ -36,7 +37,7 @@ Caja (the maintained fork of GNOME 2 Nautilus) was offered and not chosen.
 | Share passwords | Unchanged: remember for the session; "Remember forever" stays unavailable until the desktop keyring exists |
 | Order of work | First the real SMB, USB and NAS discovery tests in a VM, and fixes for what they find. Then **search**, **Properties for drives and shares**, and **Extract Here / Compress…** |
 | Deferred until Chris asks | Spatial mode, compact view, the Notes and Emblems panes |
-| Nemo | **Stays in the image** until Chris has toured Strider in a fresh VM and approved the replacement |
+| Nemo | ~~Stays in the image until Chris has toured Strider and approved the replacement~~ **Replaced 2026-11-22**: Chris toured Strider and approved it; Nemo left the package list (`fellowshipos` `0ffec27`) |
 
 ## The behaviour to match
 
@@ -161,8 +162,8 @@ opens a folder and closes the one you came from.
    and USB in VMs). Bookmarks (read and written), tabs, bookmarking a
    connected share, search, Properties for drives and shares, Extract Here
    and Compress… (below).
-5. **Replace Nemo** once Chris has toured Strider in a fresh VM and approved
-   it.
+5. **Replace Nemo** — *done 2026-11-22*. Chris had toured Strider and
+   approved it; Nemo left the desktop image's package list.
 
 Deferred until Chris asks for them: spatial mode, compact view, the Tree,
 History, Notes and Emblems panes.
