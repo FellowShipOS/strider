@@ -487,7 +487,7 @@ impl Files {
             gvfs::Event::Listed { req, uri, items, note } => {
                 let Some((asked, hist)) = self.take_pending(req) else { return Task::none() };
                 tracing::info!(%uri, items = items.len(), "listed");
-                if asked == PathBuf::from(places::NETWORK) {
+                if asked == std::path::Path::new(places::NETWORK) {
                     self.network_asked = None;
                     self.found.others = items;
                     let all = self.network_entries();
@@ -504,7 +504,7 @@ impl Files {
                 }
                 let Some((asked, hist)) = self.take_pending(req) else { return Task::none() };
                 tracing::info!(%uri, %why, "couldn't open");
-                if asked == PathBuf::from(places::NETWORK) {
+                if asked == std::path::Path::new(places::NETWORK) {
                     self.network_asked = None;
                     // The NAS machines can still be listed; say why the rest can't.
                     self.found.others.clear();

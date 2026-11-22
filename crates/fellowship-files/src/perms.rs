@@ -41,6 +41,7 @@ impl Class {
 
 /// An access level in old Nautilus's words, and the read/write/execute bits
 /// it stands for.
+#[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
     None,

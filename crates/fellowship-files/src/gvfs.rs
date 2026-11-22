@@ -669,10 +669,8 @@ async fn eject(key: String) -> Option<String> {
             drive.eject_with_operation_future(flags, Some(&op)).await
         } else if volume.can_eject() {
             volume.eject_with_operation_future(flags, Some(&op)).await
-        } else if let Some(mount) = volume.get_mount() {
-            mount.unmount_with_operation_future(flags, Some(&op)).await
         } else {
-            return None;
+            volume.get_mount()?.unmount_with_operation_future(flags, Some(&op)).await
         };
         mounted(&op);
         return Some(match done {

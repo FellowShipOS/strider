@@ -486,9 +486,7 @@ impl Files {
                         }
                     }
                     None => {
-                        for s in &mut self.selected {
-                            *s = false;
-                        }
+                        self.selected.fill(false);
                     }
                 }
                 self.context = Some((item, self.cursor));

@@ -133,9 +133,7 @@ impl Files {
                 let Some(drag) = self.drag.take() else { return Task::none() };
                 if !drag.active {
                     if let Some(i) = drag.collapse_to {
-                        for s in &mut self.selected {
-                            *s = false;
-                        }
+                        self.selected.fill(false);
                         if let Some(s) = self.selected.get_mut(i) {
                             *s = true;
                         }

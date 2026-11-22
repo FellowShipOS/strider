@@ -66,7 +66,7 @@ impl Database {
                 }
             }
         }
-        db.patterns.sort_by(|a, b| b.0.cmp(&a.0));
+        db.patterns.sort_by_key(|p| std::cmp::Reverse(p.0));
         db
     }
 

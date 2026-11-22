@@ -312,15 +312,10 @@ mod tests {
         let current = Arc::new(AtomicU64::new(1));
         let mut rx = run(root.clone(), "report", false, 1, current.clone());
         let mut names = Vec::new();
-        loop {
-            match iced::futures::executor::block_on(iced::futures::StreamExt::next(&mut rx)) {
-                Some(f) => {
-                    names.extend(f.entries.iter().map(|e| (e.name.clone(), e.note.clone())));
-                    if f.done {
-                        break;
-                    }
-                }
-                None => break,
+        while let Some(f) = iced::futures::executor::block_on(iced::futures::StreamExt::next(&mut rx)) {
+            names.extend(f.entries.iter().map(|e| (e.name.clone(), e.note.clone())));
+            if f.done {
+                break;
             }
         }
         names.sort();

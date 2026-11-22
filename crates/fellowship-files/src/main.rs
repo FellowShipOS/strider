@@ -9,6 +9,8 @@
 //! `fellowship-files [FOLDER | file:///… | smb://… | network:///]` opens a
 //! window on a place.
 
+#![allow(clippy::collapsible_if)]
+
 mod actions;
 mod apps;
 mod archive;
@@ -496,9 +498,7 @@ impl Files {
     }
 
     pub fn select_index(&mut self, i: usize) -> Task<Message> {
-        for s in &mut self.selected {
-            *s = false;
-        }
+        self.selected.fill(false);
         if let Some(s) = self.selected.get_mut(i) {
             *s = true;
             self.anchor = Some(i);
@@ -843,9 +843,7 @@ impl Files {
                         *s = (lo..=hi).contains(&k);
                     }
                 } else {
-                    for s in &mut self.selected {
-                        *s = false;
-                    }
+                    self.selected.fill(false);
                     self.selected[i] = true;
                     self.anchor = Some(i);
                 }
@@ -865,16 +863,12 @@ impl Files {
                 Task::none()
             }
             Message::ClearSelection => {
-                for s in &mut self.selected {
-                    *s = false;
-                }
+                self.selected.fill(false);
                 self.anchor = None;
                 Task::none()
             }
             Message::SelectAll => {
-                for s in &mut self.selected {
-                    *s = true;
-                }
+                self.selected.fill(true);
                 Task::none()
             }
             Message::InvertSelection => {

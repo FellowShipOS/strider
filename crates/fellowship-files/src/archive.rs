@@ -106,7 +106,7 @@ fn run(mut cmd: Command, cancel: &Arc<AtomicBool>) -> Result<(), String> {
             Ok(Some(status)) if status.success() => return Ok(()),
             Ok(Some(_)) => {
                 let text = reader.join().unwrap_or_default();
-                let last = text.lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap_or("it stopped with an error").to_string();
+                let last = text.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("it stopped with an error").to_string();
                 return Err(last);
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
