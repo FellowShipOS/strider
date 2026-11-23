@@ -1079,7 +1079,10 @@ impl Files {
                 Task::none()
             }
             Message::About => {
-                self.notice(format!("Strider {}, the FellowshipOS file manager: old Nautilus's way of working, rebuilt.", env!("CARGO_PKG_VERSION")));
+                let release = fellowship_ipc::release::installed()
+                    .map(|v| format!(" {}", fellowship_ipc::release::release(&v)))
+                    .unwrap_or_default();
+                self.notice(format!("Strider, from FellowshipOS{release}: old Nautilus's way of working, rebuilt."));
                 Task::none()
             }
         }
