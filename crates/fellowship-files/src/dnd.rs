@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use iced::{Point, Task};
 
 use crate::actions::Direction;
+use crate::crossdrag::Event;
 use crate::ops::{self, Job};
 use crate::{Files, Message};
 
@@ -35,6 +36,22 @@ pub enum Choice {
     Move,
     Copy,
     Link,
+}
+
+/// Somewhere a drop can land.
+#[derive(Debug, Clone)]
+pub enum Spot {
+    Item(usize),
+    Place(PathBuf),
+}
+
+impl Spot {
+    pub fn id(&self) -> iced::advanced::widget::Id {
+        match self {
+            Spot::Item(i) => format!("item {i}").into(),
+            Spot::Place(p) => format!("place {}", p.display()).into(),
+        }
+    }
 }
 
 pub struct Drag {
@@ -85,7 +102,7 @@ impl Files {
         if inside || self.width <= 0.0 {
             return;
         }
-        if self.dragging().is_some_and(|d| crate::dragout::start(&d.paths)) {
+        if self.dragging().is_some_and(|d| crate::crossdrag::start(&d.paths)) {
             self.drag = None;
             self.over = None;
             self.over_place = None;
@@ -99,7 +116,7 @@ impl Files {
     /// Where a drop would land now: a folder under the pointer (not one being
     /// dragged), a place, or the folder shown.
     pub fn drop_target(&self) -> Option<PathBuf> {
-        let d = self.dragging()?;
+        let Some(d) = self.dragging() else { return self.landing_place() };
         if let Some(p) = &self.over_place {
             return Some(p.clone());
         }
@@ -107,6 +124,100 @@ impl Files {
             Some(e) if e.is_dir && !d.paths.contains(&e.path) => Some(e.path.clone()),
             Some(e) if d.paths.contains(&e.path) => None,
             _ => Some(self.dir.clone()),
+        }
+    }
+
+    /// Where another program's files would land. Not the Trash, which would
+    /// throw away the originals, nor a list of search results.
+    fn landing_place(&self) -> Option<PathBuf> {
+        if !self.incoming {
+            return None;
+        }
+        let folder = self.over.and_then(|i| self.visible.get(i)).filter(|e| e.is_dir);
+        let target = match (&self.over_place, folder) {
+            (Some(place), _) => place.clone(),
+            (None, Some(e)) => e.path.clone(),
+            (None, None) if self.searching() || self.error.is_some() => return None,
+            (None, None) => self.dir.clone(),
+        };
+        let trash = crate::trash::is_trash_folder(&target) || (self.over_place.is_none() && self.in_trash());
+        (!trash && !crate::places::is_uri(&target)).then_some(target)
+    }
+
+    /// The folders in sight and the places a drop could land on.
+    fn spots(&self) -> Vec<Spot> {
+        let folders = crate::view::items_in_sight(self).filter(|i| self.visible.get(*i).is_some_and(|e| e.is_dir)).map(Spot::Item);
+        let places = self.places.0.iter().chain(&self.places.1).filter(|p| p.waiting.is_none()).filter_map(|p| p.path.clone());
+        let drives = self.devices.iter().filter_map(|d| d.root.clone());
+        folders.chain(places.chain(drives).map(Spot::Place)).collect()
+    }
+
+    pub fn hover(&mut self, spot: Option<&Spot>) {
+        if !self.incoming {
+            return;
+        }
+        (self.over, self.over_place) = match spot {
+            Some(Spot::Item(i)) => (Some(*i), None),
+            Some(Spot::Place(p)) => (None, Some(p.clone())),
+            None => (None, None),
+        };
+    }
+
+    /// A drag between programs, over this window.
+    pub fn cross(&mut self, event: Event) -> Task<Message> {
+        match event {
+            Event::Over(at) => {
+                self.incoming = true;
+                self.cursor = at;
+                let spots = self.spots();
+                let ids = spots.iter().map(Spot::id).collect();
+                crate::under::find(at, ids).map(move |found| Message::Under(spots.clone(), found))
+            }
+            Event::Left => {
+                self.incoming = false;
+                self.over = None;
+                self.over_place = None;
+                Task::none()
+            }
+            Event::Dropped(own) => {
+                let target = self.landing_place();
+                self.incoming = false;
+                self.over = None;
+                self.over_place = None;
+                let Some(target) = target else {
+                    crate::crossdrag::settle(false);
+                    return Task::none();
+                };
+                match own {
+                    // Strider's own, out and back: as if it had never left.
+                    Some(paths) => {
+                        crate::crossdrag::settle(true);
+                        if paths.contains(&target) || paths.iter().all(|p| p.parent() == Some(target.as_path())) {
+                            return Task::none();
+                        }
+                        let here = paths.iter().all(|p| same_disk(p, &target));
+                        let m = self.modifiers;
+                        let choice = if !m.control() && (m.shift() || here) { Choice::Move } else { Choice::Copy };
+                        self.drop_as(choice, paths, target)
+                    }
+                    None => {
+                        self.landing = Some(target);
+                        crate::crossdrag::take();
+                        Task::none()
+                    }
+                }
+            }
+            Event::Files(paths) => {
+                let Some(target) = self.landing.take() else { return Task::none() };
+                if paths.is_empty() {
+                    self.notice("Only files on this computer can be dropped here.");
+                    return Task::none();
+                }
+                if paths.iter().all(|p| p.parent() == Some(target.as_path())) {
+                    return Task::none();
+                }
+                self.drop_as(Choice::Copy, paths, target)
+            }
         }
     }
 
@@ -186,6 +297,13 @@ impl Files {
     }
 
     fn drop_as(&mut self, choice: Choice, paths: Vec<PathBuf>, target: PathBuf) -> Task<Message> {
+        // A folder copied into itself would never end.
+        if choice == Choice::Copy {
+            if let Some(p) = paths.iter().find(|p| target.starts_with(p)) {
+                self.notice(format!("\u{201c}{}\u{201d} can't be copied into itself.", crate::view::folder_name(p)));
+                return Task::none();
+            }
+        }
         match choice {
             Choice::Move => self.run_job(Job::Move { sources: paths, dest: target }, Direction::Do),
             Choice::Copy => self.run_job(Job::Copy { sources: paths, dest: target }, Direction::Do),
