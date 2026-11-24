@@ -241,8 +241,10 @@ Known limits:
 
 Known limits of milestone 2:
 
-- Dragging to or from **other programs** isn't built: iced has no Wayland
-  drag-and-drop for apps. Within Strider it works.
+- Dragging **to other programs** works once the pointer leaves the window
+  (`dragout.rs`, on the window's own Wayland connection, since iced has no
+  drag and drop between apps); only copying is offered. Dragging **from** other
+  programs, between two Strider windows, and by touch isn't built.
 - The File Operations panel sits in the window rather than in a window of
   its own, as GNOME 2 had it.
 - **Alt+drag** can't be checked in a nested session (Alt moves windows
