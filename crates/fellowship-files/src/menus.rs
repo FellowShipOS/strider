@@ -6,7 +6,7 @@ use crate::folder::SortKey;
 use crate::prefs::ViewKind;
 use crate::actions::Action;
 use crate::net::Net;
-use crate::{Files, MenuId, Message, places};
+use crate::{Files, MenuId, Message, places, terminal};
 
 pub struct Item {
     pub label: String,
@@ -57,6 +57,27 @@ fn undo_label(verb: &str, record: Option<&crate::ops::Record>) -> String {
     }
 }
 
+/// Open in Terminal for a folder. Listed even where it can't be, greyed.
+fn folder_terminal(dir: &std::path::Path) -> Item {
+    let can = terminal::available() && terminal::local(dir).is_some_and(|d| d.is_dir());
+    act("Open in Terminal", "", Action::Terminal(dir.to_path_buf())).enabled(can)
+}
+
+/// For one file, what a terminal can do with it: open it in an editor, run
+/// it, both, or neither.
+fn file_terminal(entry: &crate::folder::Entry) -> Vec<Item> {
+    let Some(path) = terminal::local(&entry.path).filter(|_| terminal::available()) else { return Vec::new() };
+    let can = terminal::for_file(&path, &entry.mime);
+    let mut v = Vec::new();
+    if can.open {
+        v.push(act("Open in Terminal", "", Action::TerminalOpen(path.clone())));
+    }
+    if can.run {
+        v.push(act("Run in Terminal", "", Action::TerminalRun(path)));
+    }
+    v
+}
+
 /// "Open with Ristretto" (the default, Enter), up to three other apps that
 /// say they open the type, and "Open with Other Application…". Folders
 /// open here.
@@ -68,6 +89,7 @@ fn open_items(s: &Files) -> Vec<Item> {
             item("Open", "Enter", Message::OpenSelection),
             item("Open in New Tab", "", Message::Tab(crate::tabs::TabMsg::New(Some(first.path.clone())))),
             item("Open in New Window", "", Message::OpenInWindow(first.path.clone())),
+            folder_terminal(&first.path),
         ];
     }
     if first.is_dir || picked.iter().any(|e| e.mime != first.mime) {
@@ -83,6 +105,9 @@ fn open_items(s: &Files) -> Vec<Item> {
         v.push(act(format!("Open with {}", app.name), "", Action::OpenWith(app.id.clone())));
     }
     v.push(act("Open with Other Application\u{2026}", "", Action::OpenWithOther));
+    if picked.len() == 1 {
+        v.extend(file_terminal(first));
+    }
     v
 }
 
@@ -97,6 +122,7 @@ pub fn context(s: &Files, on_item: bool) -> Vec<Item> {
             true => vec![item("Open", "Enter", Message::OpenSelection)],
             false => vec![
                 item("Reload", "F5", Message::Reload),
+                folder_terminal(&s.dir),
                 item("Connect to Server\u{2026}", "", Message::Net(Net::ConnectOpen)).rule(),
             ],
         };
@@ -126,6 +152,7 @@ pub fn context(s: &Files, on_item: bool) -> Vec<Item> {
         (false, false) => vec![
             act("Create Folder", "Shift+Ctrl+N", Action::NewFolder),
             act("Paste", "Ctrl+V", Action::Paste),
+            folder_terminal(&s.dir).rule(),
             item("Select All", "Ctrl+A", Message::SelectAll).rule(),
             item("Show Hidden Files", "Ctrl+H", Message::ToggleHidden).check(s.prefs.show_hidden),
             act(undo_label("Undo", s.undo.last()), "Ctrl+Z", Action::Undo).enabled(!s.undo.is_empty()).rule(),
@@ -143,6 +170,7 @@ pub fn place_menu(_s: &Files, path: &std::path::Path, mark: bool) -> Vec<Item> {
         item("Open", "", Message::Go(p.clone())),
         item("Open in New Tab", "", Message::Tab(crate::tabs::TabMsg::New(Some(p.clone())))),
         item("Open in New Window", "", Message::OpenInWindow(p.clone())),
+        folder_terminal(path),
     ];
     if mark {
         v.push(item("Remove Bookmark", "", Message::Mark(crate::bookmarks::Mark::RemovePlace(p.clone()))).rule());
@@ -181,6 +209,7 @@ pub fn items(id: MenuId, s: &Files) -> Vec<Item> {
                 act("Create Folder", "Shift+Ctrl+N", Action::NewFolder).enabled(!s.in_trash()),
                 item("Open", "Enter", Message::OpenSelection).enabled(any).rule(),
                 act("Open with Other Application\u{2026}", "", Action::OpenWithOther).enabled(any && !s.is_remote()),
+                folder_terminal(&s.dir).enabled(terminal::available() && !s.in_trash() && terminal::local(&s.dir).is_some()),
                 act("Compress\u{2026}", "", Action::CompressOpen).enabled(any && !s.is_remote() && !s.in_trash()),
                 item("Open Location…", "Ctrl+L", Message::LocationOpen(s.dir.display().to_string())),
                 item("Connect to Server\u{2026}", "", Message::Net(Net::ConnectOpen)),

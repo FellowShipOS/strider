@@ -92,6 +92,9 @@ as behaviour to implement, not as code to copy.
   that can be cancelled; short ones never show it.
 - **Delete** moves to the Trash. Shift+Delete deletes for good, after a
   confirmation. The Trash can restore an item to where it came from.
+- **Terminal** (2026-11-24): right-click on empty space, a folder or a place has
+  Open in Terminal; a text file has it too (an editor in a terminal), and a
+  program or script marked to run has Run in Terminal.
 - **Running a program file**: an executable text file asks Run in Terminal,
   Display, Run, or Cancel.
 

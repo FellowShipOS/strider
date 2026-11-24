@@ -50,6 +50,11 @@ pub enum Action {
     /// Open the selected files in an app, by its desktop id.
     OpenWith(String),
     OpenWithOther,
+    /// A terminal in a folder.
+    Terminal(PathBuf),
+    /// The selected file in an editor in a terminal, or run in one.
+    TerminalOpen(PathBuf),
+    TerminalRun(PathBuf),
     OpenWithFilter(String),
     OpenWithPick(String),
     OpenWithRemember(bool),
@@ -173,6 +178,17 @@ pub fn parse_clipboard(text: &str) -> Option<(bool, Vec<PathBuf>)> {
 impl Files {
     pub fn selected_paths(&self) -> Vec<PathBuf> {
         self.visible.iter().zip(&self.selected).filter(|(_, s)| **s).map(|(e, _)| e.path.clone()).collect()
+    }
+
+    fn in_terminal(&mut self, path: &Path, open: fn(&Path) -> Result<(), String>) -> Task<Message> {
+        let done = match crate::terminal::local(path) {
+            Some(path) => open(&path),
+            None => Err("A terminal can\u{2019}t go there: it isn\u{2019}t on this computer.".into()),
+        };
+        if let Err(why) = done {
+            self.notice(why);
+        }
+        Task::none()
     }
 
     pub fn in_trash(&self) -> bool {
@@ -566,6 +582,9 @@ impl Files {
                 }
                 Task::none()
             }
+            Action::Terminal(path) => self.in_terminal(&path, crate::terminal::open_folder),
+            Action::TerminalOpen(path) => self.in_terminal(&path, crate::terminal::open_file),
+            Action::TerminalRun(path) => self.in_terminal(&path, crate::terminal::run_file),
             Action::OpenWithOther => {
                 let paths = self.selected_paths();
                 let Some(first) = paths.first() else { return Task::none() };
