@@ -24,6 +24,7 @@ mod gvfs;
 mod icons;
 mod md5;
 mod menus;
+mod terminal;
 mod mime;
 mod nas;
 mod net;
