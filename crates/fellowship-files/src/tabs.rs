@@ -106,6 +106,7 @@ impl Files {
             }
             TabMsg::Close(i) => {
                 if self.tabs.len() <= 1 {
+                    crate::crossdrag::stop();
                     return iced::exit();
                 }
                 if i >= self.tabs.len() {

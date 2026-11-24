@@ -17,6 +17,8 @@ mod archive;
 mod bookmarks;
 mod dialogs;
 mod dnd;
+mod crossdrag;
+mod under;
 mod folder;
 mod gvfs;
 mod icons;
@@ -107,6 +109,12 @@ pub enum Message {
     /// Escape that a text field kept for itself (renaming).
     EscapeCaptured,
     Dnd(dnd::Dnd),
+    /// The window is open.
+    Opened(iced::window::Id),
+    /// A drag between programs, over this window.
+    Cross(crossdrag::Event),
+    /// What is under it, when last asked.
+    Under(Vec<dnd::Spot>, Option<usize>),
     Net(net::Net),
     Mark(bookmarks::Mark),
     Tab(tabs::TabMsg),
@@ -166,6 +174,10 @@ pub struct Files {
     pub cursor: iced::Point,
     pub properties: Option<actions::Properties>,
     pub drag: Option<dnd::Drag>,
+    /// Files from another program are over the window.
+    pub incoming: bool,
+    /// Where files being dropped here are to go.
+    pub landing: Option<PathBuf>,
     pub drop_ask: Option<dnd::Ask>,
     /// The item and the place under the pointer, for drops.
     pub over: Option<usize>,
@@ -285,6 +297,8 @@ impl Files {
             cursor: iced::Point::ORIGIN,
             properties: None,
             drag: None,
+            incoming: false,
+            landing: None,
             drop_ask: None,
             over: None,
             over_place: None,
@@ -1047,14 +1061,24 @@ impl Files {
                 }
                 Task::none()
             }
-            Message::Close => iced::exit(),
+            Message::Close => {
+                crossdrag::stop();
+                iced::exit()
+            }
             Message::Act(action) => self.act(action),
             Message::CursorAt(p) => {
                 self.cursor = p;
                 self.moved();
+                self.leave_window();
                 Task::none()
             }
             Message::Dnd(event) => self.dnd(event),
+            Message::Opened(id) => iced::window::run(id, crossdrag::attach).discard(),
+            Message::Cross(event) => self.cross(event),
+            Message::Under(spots, found) => {
+                self.hover(found.and_then(|i| spots.get(i)));
+                Task::none()
+            }
             Message::Net(action) => self.net(action),
             Message::Mark(m) => self.mark(m),
             Message::Stop => {
@@ -1121,6 +1145,13 @@ impl Files {
                 _ => None,
             }),
             iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::Tick),
+            iced::window::open_events().map(Message::Opened),
+            iced::window::close_requests().map(|_| Message::Close),
+            if crossdrag::attached() {
+                Subscription::run(crossdrag::events).map(Message::Cross)
+            } else {
+                Subscription::none()
+            },
             iced::window::resize_events().map(|(_, size)| Message::Resized(size)),
         ])
     }
@@ -1166,6 +1197,8 @@ fn main() -> iced::Result {
     let mut window = iced::window::Settings {
         size: Size::new(1100.0, 720.0),
         min_size: Some(Size::new(560.0, 360.0)),
+        // Asked for, so dragging between programs can stop first.
+        exit_on_close_request: false,
         ..Default::default()
     };
     window.platform_specific.application_id = "org.fellowship.Files".into();
