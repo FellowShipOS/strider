@@ -1172,6 +1172,7 @@ fn main() -> iced::Result {
     iced::application(Files::boot, Files::update, view::view)
         .title(Files::title)
         .theme(Files::theme)
+        .default_font(iced::Font::with_name(fellowship_theme::fonts::DESKTOP))
         .subscription(Files::subscription)
         .window(window)
         .run()
