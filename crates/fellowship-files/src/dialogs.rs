@@ -541,6 +541,10 @@ pub fn progress(s: &Files) -> Option<Element<'_, Message>> {
 /// While dragging: what's being dragged, and what a drop would do, by the
 /// pointer.
 pub fn drag_label(s: &Files) -> Option<Element<'_, Message>> {
+    if s.incoming {
+        let label = container(text(format!("Drop in {}", crate::view::folder_name(&s.drop_target()?))).size(12)).padding([4, 10]).style(style::menu);
+        return Some(column![space().height(s.cursor.y + 18.0), row![space().width(s.cursor.x + 64.0), label]].into());
+    }
     let d = s.dragging()?;
     let what = match d.paths.as_slice() {
         [one] => one.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),

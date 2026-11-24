@@ -9,7 +9,7 @@ use iced::{Alignment, Element, Length};
 use crate::folder::{self, Entry, SortKey};
 use crate::prefs::{ViewKind, ZOOMS};
 use crate::actions::{Action, RENAME_ID};
-use crate::dnd::Dnd;
+use crate::dnd::{Dnd, Spot};
 use crate::net::Net;
 use crate::{Files, LOCATION_ID, MenuId, Message, VIEW_ID, dialogs, icons, menus, places, style};
 
@@ -279,14 +279,14 @@ fn side_pane<'a>(s: &'a Files) -> Element<'a, Message> {
         } else {
             s.icons.folder(18.0)
         };
-        let target = p.path.is_some() && s.dragging().is_some() && s.over_place == p.path;
+        let target = p.path.is_some() && (s.dragging().is_some() || s.incoming) && s.over_place == p.path;
         let b = button(row![icon, label].spacing(10).align_y(Alignment::Center))
             .width(Length::Fill)
             .padding([5, 10])
             .style(style::place(selected || target))
             .on_press(msg);
         match (&p.path, p.waiting) {
-            (Some(path), None) => mouse_area(b)
+            (Some(path), None) => mouse_area(container(b).id(Spot::Place(path.clone()).id()))
                 .on_enter(Message::Dnd(Dnd::OverPlace(path.clone())))
                 .on_exit(Message::Dnd(Dnd::LeftPlace(path.clone())))
                 .on_right_press(Message::Act(Action::PlaceMenu(path.clone(), mark)))
@@ -311,7 +311,7 @@ fn side_pane<'a>(s: &'a Files) -> Element<'a, Message> {
             .on_press(Message::Net(Net::OpenDevice(d.key.clone())));
         let props = Message::Net(Net::Properties(crate::placeprops::Of::Device(d.key.clone())));
         let open: Element<'a, Message> = match &d.root {
-            Some(root) => mouse_area(open)
+            Some(root) => mouse_area(container(open).id(Spot::Place(root.clone()).id()))
                 .on_enter(Message::Dnd(Dnd::OverPlace(root.clone())))
                 .on_exit(Message::Dnd(Dnd::LeftPlace(root.clone())))
                 .on_right_press(props)
@@ -429,7 +429,7 @@ fn icon_view(s: &Files) -> Element<'_, Message> {
                 cell = cell.push(text(folder::date_text(e.modified)).size(11).style(style::muted).align_x(Alignment::Center).width(Length::Fill));
             }
             let target = s.drop_target().as_deref() == Some(e.path.as_path());
-            let boxed = container(cell).width(width).height(height).padding(6).clip(true).style(move |t: &iced::Theme| if target { style::drop_target(t) } else { style::item(selected)(t) });
+            let boxed = container(cell).id(Spot::Item(i).id()).width(width).height(height).padding(6).clip(true).style(move |t: &iced::Theme| if target { style::drop_target(t) } else { style::item(selected)(t) });
             line = line.push(
                 mouse_area(boxed)
                     .on_press(Message::Select(i))
@@ -499,7 +499,7 @@ fn list_view(s: &Files) -> Element<'_, Message> {
         .spacing(0)
         .align_y(Alignment::Center);
         let target = s.drop_target().as_deref() == Some(e.path.as_path());
-        let boxed = container(line).padding([0, 16]).height(h).align_y(Alignment::Center).width(Length::Fill).style(move |t: &iced::Theme| if target { style::drop_target(t) } else { style::row(i, selected)(t) });
+        let boxed = container(line).id(Spot::Item(i).id()).padding([0, 16]).height(h).align_y(Alignment::Center).width(Length::Fill).style(move |t: &iced::Theme| if target { style::drop_target(t) } else { style::row(i, selected)(t) });
         rows = rows.push(
             mouse_area(boxed)
                 .on_press(Message::Select(i))

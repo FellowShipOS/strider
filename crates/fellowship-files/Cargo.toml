@@ -11,10 +11,13 @@ fellowship-apps.workspace = true
 fellowship-theme.workspace = true
 gio = "0.18"
 zbus = { version = "5", default-features = false, features = ["tokio"] }
-iced = { version = "0.14", features = ["image", "svg", "tokio"] }
+iced = { version = "0.14", features = ["advanced", "image", "svg", "tokio"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }
 png = "0.18"
 libc = "0.2"
+# Dragging files to other programs, on the window's own connection
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
