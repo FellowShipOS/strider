@@ -17,6 +17,7 @@ mod archive;
 mod bookmarks;
 mod dialogs;
 mod dnd;
+mod dragout;
 mod folder;
 mod gvfs;
 mod icons;
@@ -107,6 +108,10 @@ pub enum Message {
     /// Escape that a text field kept for itself (renaming).
     EscapeCaptured,
     Dnd(dnd::Dnd),
+    /// The window is open.
+    Opened(iced::window::Id),
+    /// A drag is out of the window: answer whoever asks for it.
+    DragOut,
     Net(net::Net),
     Mark(bookmarks::Mark),
     Tab(tabs::TabMsg),
@@ -1051,10 +1056,17 @@ impl Files {
             Message::Act(action) => self.act(action),
             Message::CursorAt(p) => {
                 self.cursor = p;
+                dragout::poll();
                 self.moved();
+                self.leave_window();
                 Task::none()
             }
             Message::Dnd(event) => self.dnd(event),
+            Message::Opened(id) => iced::window::run(id, dragout::attach).discard(),
+            Message::DragOut => {
+                dragout::poll();
+                Task::none()
+            }
             Message::Net(action) => self.net(action),
             Message::Mark(m) => self.mark(m),
             Message::Stop => {
@@ -1121,6 +1133,12 @@ impl Files {
                 _ => None,
             }),
             iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::Tick),
+            iced::window::open_events().map(Message::Opened),
+            if dragout::active() {
+                iced::time::every(std::time::Duration::from_millis(20)).map(|_| Message::DragOut)
+            } else {
+                Subscription::none()
+            },
             iced::window::resize_events().map(|(_, size)| Message::Resized(size)),
         ])
     }
@@ -1169,11 +1187,13 @@ fn main() -> iced::Result {
         ..Default::default()
     };
     window.platform_specific.application_id = "org.fellowship.Files".into();
-    iced::application(Files::boot, Files::update, view::view)
+    let result = iced::application(Files::boot, Files::update, view::view)
         .title(Files::title)
         .theme(Files::theme)
         .default_font(iced::Font::with_name(fellowship_theme::fonts::DESKTOP))
         .subscription(Files::subscription)
         .window(window)
-        .run()
+        .run();
+    dragout::forget();
+    result
 }

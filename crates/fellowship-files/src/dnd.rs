@@ -78,6 +78,20 @@ impl Files {
         }
     }
 
+    /// A drag that leaves the window goes to other programs.
+    pub fn leave_window(&mut self) {
+        let Point { x, y } = self.cursor;
+        let inside = x >= 0.0 && y >= 0.0 && x < self.width && y < self.height;
+        if inside || self.width <= 0.0 {
+            return;
+        }
+        if self.dragging().is_some_and(|d| crate::dragout::start(&d.paths)) {
+            self.drag = None;
+            self.over = None;
+            self.over_place = None;
+        }
+    }
+
     pub fn dragging(&self) -> Option<&Drag> {
         self.drag.as_ref().filter(|d| d.active)
     }
