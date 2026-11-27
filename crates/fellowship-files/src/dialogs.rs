@@ -538,12 +538,11 @@ pub fn progress(s: &Files) -> Option<Element<'_, Message>> {
     Some(column![space().height(Length::Fill), row![space().width(Length::Fill), panel].padding(14)].into())
 }
 
-/// While dragging: what's being dragged, and what a drop would do, by the
-/// pointer.
+/// While dragging (non-Wayland fallback): what's being dragged, and what a drop
+/// would do, by the pointer. On Wayland the compositor draws the drag card.
 pub fn drag_label(s: &Files) -> Option<Element<'_, Message>> {
     if s.incoming {
-        let label = container(text(format!("Drop in {}", crate::view::folder_name(&s.drop_target()?))).size(12)).padding([4, 10]).style(style::menu);
-        return Some(column![space().height(s.cursor.y + 18.0), row![space().width(s.cursor.x + 64.0), label]].into());
+        return None;
     }
     let d = s.dragging()?;
     let what = match d.paths.as_slice() {

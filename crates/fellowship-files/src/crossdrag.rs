@@ -31,8 +31,8 @@ const URIS: &str = "text/uri-list";
 const GNOME_FILES: &str = "x-special/gnome-copied-files";
 const TEXT_UTF8: &str = "text/plain;charset=utf-8";
 const TEXT: &str = "text/plain";
-/// The dragged picture's width and height.
-const ICON: usize = 48;
+/// Buffer scale for the drag card when `wl_surface` v3+ is available.
+const CARD_SCALE: i32 = 2;
 /// A list of files longer than this isn't one.
 const MAX_LIST: u64 = 16 * 1024 * 1024;
 
@@ -218,6 +218,11 @@ pub fn start(paths: &[PathBuf]) -> bool {
     OUT.get().is_some_and(|out| out.start(paths))
 }
 
+/// The paths Strider is currently dragging through the compositor, if any.
+pub fn active_paths() -> Option<Vec<PathBuf>> {
+    OUT.get().and_then(|out| lock(&out.state).drag.as_ref().map(|d| d.paths.clone()))
+}
+
 /// Take what was dropped: the files come later, as `Event::Files`.
 pub fn take() {
     let Some(out) = OUT.get() else { return };
@@ -273,8 +278,13 @@ impl Out {
             old.end();
         }
         let p = fellowship_theme::colours();
-        let pixels = picture(paths.first().is_some_and(|p| p.is_dir()), paths.len() > 1, rgb(p.raised), rgb(p.accent));
-        let Some(buffer) = self.buffer(&pixels) else { return false };
+        let icon = self.compositor.create_surface(&self.qh, ());
+        let scale = if icon.version() >= 3 { CARD_SCALE } else { 1 };
+        let card = drag_card(paths, scale, rgb(p.raised), rgb(p.accent), rgb(p.text), rgb(p.accent_text));
+        let Some(buffer) = self.buffer(&card.pixels, card.width, card.height) else {
+            icon.destroy();
+            return false;
+        };
         let source = self.manager.create_data_source(&self.qh, ());
         source.offer(URIS.into());
         source.offer(GNOME_FILES.into());
@@ -284,22 +294,24 @@ impl Out {
         // negotiate `move` (e.g. Chrome/Electron dropEffect="move") accept the
         // drop. Strider never deletes source files when a cross-app drag ends.
         source.set_actions(DndAction::Copy | DndAction::Move);
-        let icon = self.compositor.create_surface(&self.qh, ());
         self.device.start_drag(Some(&source), &self.window, Some(&icon), serial);
+        if scale > 1 {
+            icon.set_buffer_scale(scale);
+        }
         if icon.version() >= 5 {
             icon.attach(Some(&buffer), 0, 0);
-            icon.offset(10, 10);
+            icon.offset(12, 14);
         } else {
-            icon.attach(Some(&buffer), 10, 10);
+            icon.attach(Some(&buffer), 12, 14);
         }
-        icon.damage(0, 0, ICON as i32, ICON as i32);
+        icon.damage(0, 0, card.width / scale, card.height / scale);
         icon.commit();
         state.drag = Some(Drag { source, icon, buffer, paths: paths.to_vec() });
         let _ = self.connection.flush();
         true
     }
 
-    fn buffer(&self, pixels: &[u8]) -> Option<wl_buffer::WlBuffer> {
+    fn buffer(&self, pixels: &[u8], width: i32, height: i32) -> Option<wl_buffer::WlBuffer> {
         // SAFETY: a new descriptor, owned from here on.
         let fd = unsafe { libc::memfd_create(c"fellowship-drag".as_ptr(), libc::MFD_CLOEXEC) };
         if fd < 0 {
@@ -307,9 +319,9 @@ impl Out {
         }
         let mut file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
         file.write_all(pixels).ok()?;
-        let side = ICON as i32;
-        let pool = self.shm.create_pool(file.as_fd(), side * side * 4, &self.qh, ());
-        let buffer = pool.create_buffer(0, side, side, side * 4, wl_shm::Format::Argb8888, &self.qh, ());
+        let stride = width * 4;
+        let pool = self.shm.create_pool(file.as_fd(), stride * height, &self.qh, ());
+        let buffer = pool.create_buffer(0, width, height, stride, wl_shm::Format::Argb8888, &self.qh, ());
         pool.destroy();
         Some(buffer)
     }
@@ -319,32 +331,341 @@ fn rgb(c: fellowship_theme::Rgb) -> [u8; 3] {
     [c.0, c.1, c.2]
 }
 
-/// A sheet with a turned corner, or a folder; two of them for several items.
-/// ARGB, little-endian, as wl_shm wants it.
-fn picture(folder: bool, several: bool, fill: [u8; 3], line: [u8; 3]) -> Vec<u8> {
-    let inside = |x: i32, y: i32| -> bool {
-        if folder {
-            (4..40).contains(&x) && (14..36).contains(&y) || (4..18).contains(&x) && (9..14).contains(&y)
-        } else {
-            (8..36).contains(&x) && (4..40).contains(&y) && x - y < 22
-        }
-    };
-    let shade = |x: i32, y: i32| -> Option<[u8; 3]> {
-        if !inside(x, y) {
-            return None;
-        }
-        let edge = [(2, 0), (-2, 0), (0, 2), (0, -2)].iter().any(|(dx, dy)| !inside(x + dx, y + dy));
-        Some(if edge { line } else { fill })
-    };
-    let mut out = vec![0; ICON * ICON * 4];
-    for (i, px) in out.chunks_mut(4).enumerate() {
-        let (x, y) = ((i % ICON) as i32, (i / ICON) as i32);
-        let colour = shade(x, y).or_else(|| several.then(|| shade(x - 6, y - 6)).flatten());
-        if let Some([r, g, b]) = colour {
-            px.copy_from_slice(&[b, g, r, 255]);
+struct Card {
+    width: i32,
+    height: i32,
+    /// Premultiplied ARGB8888 (little-endian BGRA), as `wl_shm` expects.
+    pixels: Vec<u8>,
+}
+
+struct TextEngine {
+    fonts: cosmic_text::FontSystem,
+    swash: cosmic_text::SwashCache,
+}
+
+static TEXT_ENGINE: OnceLock<Mutex<TextEngine>> = OnceLock::new();
+
+fn with_text_engine<R>(f: impl FnOnce(&mut TextEngine) -> R) -> R {
+    let mutex = TEXT_ENGINE.get_or_init(|| {
+        Mutex::new(TextEngine { fonts: cosmic_text::FontSystem::new(), swash: cosmic_text::SwashCache::new() })
+    });
+    let mut guard = mutex.lock().unwrap_or_else(PoisonError::into_inner);
+    f(&mut guard)
+}
+
+/// Premultiplied source-over blend of non-premultiplied `color` with alpha `a`
+/// onto little-endian premultiplied BGRA buffer `dst`.
+fn blend_px(dst: &mut [u8], w: usize, h: usize, x: i32, y: i32, color: [u8; 3], a: u8) {
+    if a == 0 || x < 0 || y < 0 || (x as usize) >= w || (y as usize) >= h {
+        return;
+    }
+    let idx = ((y as usize) * w + (x as usize)) * 4;
+    let sa = a as u32;
+    let inv = 255 - sa;
+    let sr = (color[0] as u32 * sa + 127) / 255;
+    let sg = (color[1] as u32 * sa + 127) / 255;
+    let sb = (color[2] as u32 * sa + 127) / 255;
+    let db = dst[idx] as u32;
+    let dg = dst[idx + 1] as u32;
+    let dr = dst[idx + 2] as u32;
+    let da = dst[idx + 3] as u32;
+    dst[idx] = (sb + (db * inv + 127) / 255).min(255) as u8;
+    dst[idx + 1] = (sg + (dg * inv + 127) / 255).min(255) as u8;
+    dst[idx + 2] = (sr + (dr * inv + 127) / 255).min(255) as u8;
+    dst[idx + 3] = (sa + (da * inv + 127) / 255).min(255) as u8;
+}
+
+/// Signed distance to a rounded rectangle centered at `(cx, cy)` with half-extents `(hx, hy)` and corner radius `r`.
+fn sd_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let qx = (px - cx).abs() - (hx - r);
+    let qy = (py - cy).abs() - (hy - r);
+    let outside = qx.max(0.0).hypot(qy.max(0.0));
+    let inside = qx.max(qy).min(0.0);
+    outside + inside - r
+}
+
+fn draw_rounded_rect(
+    dst: &mut [u8],
+    bw: usize,
+    bh: usize,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    fill: [u8; 3],
+    fill_alpha: u8,
+    border: Option<([u8; 3], u8, f32)>,
+) {
+    let cx = x + w * 0.5;
+    let cy = y + h * 0.5;
+    let hx = w * 0.5;
+    let hy = h * 0.5;
+    let x0 = (x.floor() as i32 - 2).max(0);
+    let y0 = (y.floor() as i32 - 2).max(0);
+    let x1 = ((x + w).ceil() as i32 + 2).min(bw as i32);
+    let y1 = ((y + h).ceil() as i32 + 2).min(bh as i32);
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let d = sd_rounded_box(px as f32 + 0.5, py as f32 + 0.5, cx, cy, hx, hy, r);
+            if d > 1.0 {
+                continue;
+            }
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            let a = (fill_alpha as f32 * cov).round() as u8;
+            if a > 0 {
+                blend_px(dst, bw, bh, px, py, fill, a);
+            }
+            if let Some((bc, ba, thick)) = border {
+                if d > -thick - 1.0 {
+                    let outer = (0.5 - d).clamp(0.0, 1.0);
+                    let inner = (d + thick + 0.5).clamp(0.0, 1.0);
+                    let bcov = outer.min(inner);
+                    let alpha = (ba as f32 * bcov).round() as u8;
+                    if alpha > 0 {
+                        blend_px(dst, bw, bh, px, py, bc, alpha);
+                    }
+                }
+            }
         }
     }
+}
+
+fn draw_shadow(dst: &mut [u8], bw: usize, bh: usize, x: f32, y: f32, w: f32, h: f32, r: f32, spread: f32) {
+    let cx = x + w * 0.5;
+    let cy = y + h * 0.5;
+    let hx = w * 0.5;
+    let hy = h * 0.5;
+    let pad = spread.ceil() as i32 + 1;
+    let x0 = (x.floor() as i32 - pad).max(0);
+    let y0 = (y.floor() as i32 - pad).max(0);
+    let x1 = ((x + w).ceil() as i32 + pad).min(bw as i32);
+    let y1 = ((y + h).ceil() as i32 + pad).min(bh as i32);
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let d = sd_rounded_box(px as f32 + 0.5, py as f32 + 0.5, cx, cy, hx, hy, r);
+            if d >= spread {
+                continue;
+            }
+            let t = if d <= 0.0 { 1.0 } else { 1.0 - d / spread };
+            let a = (78.0 * t * t).round() as u8;
+            if a > 0 {
+                blend_px(dst, bw, bh, px, py, [0, 0, 0], a);
+            }
+        }
+    }
+}
+
+fn draw_item_icon(dst: &mut [u8], bw: usize, bh: usize, ox: f32, oy: f32, s: f32, folder: bool) {
+    if folder {
+        // Warm gold folder matching Strider's folder icons.
+        let tab = [194, 150, 68];
+        let body = [224, 180, 92];
+        let rim = [242, 206, 128];
+        draw_rounded_rect(dst, bw, bh, ox + 1.0 * s, oy + 2.5 * s, 8.5 * s, 5.0 * s, 1.5 * s, tab, 255, None);
+        draw_rounded_rect(
+            dst,
+            bw,
+            bh,
+            ox + 1.0 * s,
+            oy + 5.5 * s,
+            18.0 * s,
+            12.5 * s,
+            2.2 * s,
+            body,
+            255,
+            Some((rim, 160, 0.9 * s)),
+        );
+    } else {
+        // Crisp document sheet with a folded corner and subtle text lines.
+        let paper = [234, 238, 236];
+        let fold = [184, 194, 190];
+        let rule = [142, 152, 148];
+        let sx = (ox + 3.0 * s).round() as i32;
+        let sy = (oy + 1.5 * s).round() as i32;
+        let sw = (14.0 * s).round() as i32;
+        let sh = (17.0 * s).round() as i32;
+        let cut = (4.5 * s).round() as i32;
+        for dy in 0..sh {
+            for dx in 0..sw {
+                let in_corner = dx > sw - cut && dy < cut && (dx - (sw - cut)) + (cut - dy) > cut;
+                if in_corner {
+                    continue;
+                }
+                let on_fold = dx >= sw - cut && dy < cut;
+                let c = if on_fold { fold } else { paper };
+                blend_px(dst, bw, bh, sx + dx, sy + dy, c, 250);
+            }
+        }
+        // Subtle content lines inside the sheet.
+        for (row_idx, frac) in [(0, 0.56f32), (1, 0.68), (2, 0.45)] {
+            let ly = sy + ((7.0 + row_idx as f32 * 3.0) * s).round() as i32;
+            let lh = (1.2 * s).round().max(1.0) as i32;
+            let lx0 = sx + (2.4 * s).round() as i32;
+            let lw = ((sw as f32 - 4.8 * s) * frac).round() as i32;
+            for yy in ly..ly + lh {
+                for xx in lx0..lx0 + lw {
+                    blend_px(dst, bw, bh, xx, yy, rule, 210);
+                }
+            }
+        }
+    }
+}
+
+fn shape_text(engine: &mut TextEngine, label: &str, size: f32, bold: bool) -> (cosmic_text::Buffer, f32) {
+    use cosmic_text::{Attrs, Buffer, Family, Metrics, Shaping, Weight};
+    let mut buf = Buffer::new(&mut engine.fonts, Metrics::new(size, size * 1.25));
+    buf.set_size(&mut engine.fonts, Some(2000.0), Some(size * 2.0));
+    let attrs = Attrs::new()
+        .family(Family::SansSerif)
+        .weight(if bold { Weight::SEMIBOLD } else { Weight::MEDIUM });
+    buf.set_text(&mut engine.fonts, label, &attrs, Shaping::Advanced, None);
+    buf.shape_until_scroll(&mut engine.fonts, false);
+    let width = buf.layout_runs().map(|r| r.line_w).fold(0.0f32, f32::max);
+    (buf, width)
+}
+
+fn draw_text_buf(
+    engine: &mut TextEngine,
+    buf: &cosmic_text::Buffer,
+    dst: &mut [u8],
+    bw: usize,
+    bh: usize,
+    ox: f32,
+    oy: f32,
+    colour: [u8; 3],
+) {
+    let color = cosmic_text::Color::rgb(colour[0], colour[1], colour[2]);
+    buf.draw(&mut engine.fonts, &mut engine.swash, color, |gx, gy, w, h, c| {
+        if c.a() == 0 {
+            return;
+        }
+        let px0 = ox.round() as i32 + gx;
+        let py0 = oy.round() as i32 + gy;
+        for dy in 0..h as i32 {
+            for dx in 0..w as i32 {
+                blend_px(dst, bw, bh, px0 + dx, py0 + dy, [c.r(), c.g(), c.b()], c.a());
+            }
+        }
+    });
+}
+
+fn truncate_name(name: &str, max_chars: usize) -> String {
+    if name.chars().count() <= max_chars {
+        return name.to_string();
+    }
+    let mut out: String = name.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('\u{2026}');
     out
+}
+
+/// A crisp, translucent HiDPI drag card showing the file/folder icon, filename,
+/// and item count badge when dragging multiple items.
+fn drag_card(
+    paths: &[PathBuf],
+    scale: i32,
+    fill: [u8; 3],
+    accent: [u8; 3],
+    text_col: [u8; 3],
+    on_accent: [u8; 3],
+) -> Card {
+    let s = scale.max(1) as f32;
+    let folder = paths.first().is_some_and(|p| p.is_dir());
+    let count = paths.len();
+    let raw_name = paths
+        .first()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| if folder { "Folder".into() } else { "File".into() });
+    let label = truncate_name(&raw_name, 26);
+    let badge_str = (count > 1).then(|| if count > 99 { "99+".into() } else { count.to_string() });
+
+    let (label_buf, label_w, badge) = with_text_engine(|eng| {
+        let (lb, lw) = shape_text(eng, &label, 13.0 * s, false);
+        let badge = badge_str.as_ref().map(|b| shape_text(eng, b, 11.5 * s, true));
+        (lb, lw, badge)
+    });
+
+    let pad_l = 5.0 * s;
+    let pad_t = 4.0 * s;
+    let pad_r = 7.0 * s;
+    let pad_b = 9.0 * s;
+    let stack_dx = if count > 1 { 3.5 * s } else { 0.0 };
+    let stack_dy = if count > 1 { 3.5 * s } else { 0.0 };
+
+    let card_h = 36.0 * s;
+    let icon_w = 20.0 * s;
+    let badge_w = badge.as_ref().map(|(_, bw)| (*bw + 12.0 * s).max(20.0 * s)).unwrap_or(0.0);
+    let badge_gap = if badge.is_some() { 8.0 * s } else { 0.0 };
+    let inner_w = 10.0 * s + icon_w + 8.0 * s + label_w.min(185.0 * s) + badge_gap + badge_w + 11.0 * s;
+    let card_w = inner_w.clamp(112.0 * s, 272.0 * s);
+
+    let logical_w = ((pad_l + card_w + stack_dx + pad_r) / s).ceil() as i32;
+    let logical_h = ((pad_t + card_h + stack_dy + pad_b) / s).ceil() as i32;
+    let bw = (logical_w * scale) as usize;
+    let bh = (logical_h * scale) as usize;
+    let mut pixels = vec![0u8; bw * bh * 4];
+
+    let radius = 9.0 * s;
+    let border_col = [
+        ((fill[0] as u16 + accent[0] as u16 * 2) / 3) as u8,
+        ((fill[1] as u16 + accent[1] as u16 * 2) / 3) as u8,
+        ((fill[2] as u16 + accent[2] as u16 * 2) / 3) as u8,
+    ];
+
+    if count > 1 {
+        draw_shadow(&mut pixels, bw, bh, pad_l + stack_dx, pad_t + stack_dy + 2.0 * s, card_w, card_h, radius, 5.0 * s);
+        draw_rounded_rect(
+            &mut pixels,
+            bw,
+            bh,
+            pad_l + stack_dx,
+            pad_t + stack_dy,
+            card_w,
+            card_h,
+            radius,
+            fill,
+            210,
+            Some((border_col, 175, 1.0 * s)),
+        );
+    }
+
+    draw_shadow(&mut pixels, bw, bh, pad_l, pad_t + 2.5 * s, card_w, card_h, radius, 5.5 * s);
+    draw_rounded_rect(
+        &mut pixels,
+        bw,
+        bh,
+        pad_l,
+        pad_t,
+        card_w,
+        card_h,
+        radius,
+        fill,
+        238,
+        Some((border_col, 240, 1.1 * s)),
+    );
+
+    let icon_x = pad_l + 9.0 * s;
+    let icon_y = pad_t + (card_h - icon_w) * 0.5;
+    draw_item_icon(&mut pixels, bw, bh, icon_x, icon_y, s, folder);
+
+    let text_x = icon_x + icon_w + 8.0 * s;
+    let text_y = pad_t + (card_h - 13.0 * s * 1.25) * 0.5;
+    with_text_engine(|eng| {
+        draw_text_buf(eng, &label_buf, &mut pixels, bw, bh, text_x, text_y, text_col);
+        if let Some((ref bbuf, b_text_w)) = badge {
+            let pill_h = 20.0 * s;
+            let pill_x = pad_l + card_w - 9.0 * s - badge_w;
+            let pill_y = pad_t + (card_h - pill_h) * 0.5;
+            draw_rounded_rect(&mut pixels, bw, bh, pill_x, pill_y, badge_w, pill_h, pill_h * 0.5, accent, 255, None);
+            let bx = pill_x + (badge_w - b_text_w) * 0.5;
+            let by = pill_y + (pill_h - 11.5 * s * 1.25) * 0.5;
+            draw_text_buf(eng, bbuf, &mut pixels, bw, bh, bx, by, on_accent);
+        }
+    });
+
+    Card { width: bw as i32, height: bh as i32, pixels }
 }
 
 /// A file's address as `text/uri-list` has it: every byte but the plainest
@@ -512,7 +833,11 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
                     return;
                 }
                 offer.offer.accept(serial, Some(URIS.into()));
-                offer.offer.set_actions(DndAction::Copy, DndAction::Copy);
+                if state.drag.is_some() {
+                    offer.offer.set_actions(DndAction::Copy | DndAction::Move, DndAction::Move);
+                } else {
+                    offer.offer.set_actions(DndAction::Copy, DndAction::Copy);
+                }
                 state.over = Some(offer);
                 state.say(Event::Over(iced::Point::new(x as f32, y as f32)));
             }
@@ -606,11 +931,14 @@ mod tests {
 
     #[test]
     fn the_picture_fills_its_buffer_and_is_not_blank() {
-        for (folder, several) in [(false, false), (true, false), (false, true)] {
-            let p = picture(folder, several, [1, 2, 3], [4, 5, 6]);
-            assert_eq!(p.len(), ICON * ICON * 4);
-            assert!(p.chunks(4).any(|px| px[3] == 255));
-            assert_eq!(p[3], 0, "the corner is clear");
+        let single = [PathBuf::from("/tmp/clade session")];
+        let several = [PathBuf::from("/tmp/a.txt"), PathBuf::from("/tmp/b.txt")];
+        for (paths, scale) in [(single.as_slice(), 1), (single.as_slice(), 2), (several.as_slice(), 2)] {
+            let c = drag_card(paths, scale, [30, 40, 35], [200, 170, 90], [235, 240, 235], [20, 25, 22]);
+            assert!(c.width > 0 && c.height > 0);
+            assert_eq!(c.pixels.len(), (c.width * c.height * 4) as usize);
+            assert!(c.pixels.chunks(4).any(|px| px[3] > 200));
+            assert_eq!(c.pixels[3], 0, "the outer corner is clear");
         }
     }
 }
