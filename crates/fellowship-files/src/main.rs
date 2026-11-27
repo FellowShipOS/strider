@@ -113,6 +113,8 @@ pub enum Message {
     Dnd(dnd::Dnd),
     /// The window is open.
     Opened(iced::window::Id),
+    /// Wayland cross-drag finished attaching to the open window.
+    CrossAttached,
     /// A drag between programs, over this window.
     Cross(crossdrag::Event),
     /// What is under it, when last asked.
@@ -176,13 +178,24 @@ pub struct Files {
     pub cursor: iced::Point,
     pub properties: Option<actions::Properties>,
     pub drag: Option<dnd::Drag>,
+    /// Items currently lifted in an active Wayland drag (dimmed in the source view).
+    pub dragging_paths: Vec<PathBuf>,
     /// Middle-button drag handed to Wayland: ask what to do if dropped inside Strider.
     pub drag_ask: bool,
     /// Files from another program are over the window.
     pub incoming: bool,
+    /// Whether the incoming Wayland drag source supports Move (e.g. another Strider window).
+    pub incoming_can_move: bool,
+    /// Last pointer position passed to `under::find` during an incoming drag.
+    pub last_under_at: Option<iced::Point>,
     /// Where files being dropped here are to go.
     pub landing: Option<PathBuf>,
     pub drop_ask: Option<dnd::Ask>,
+    /// Last single-click on an item, for release-based double-click detection
+    /// (so touchpad tap-and-drag and fast select-then-drag never open instead of dragging).
+    pub last_click: Option<(usize, Instant, iced::Point)>,
+    /// Item pressed a second time; opened on release if it did not turn into a drag.
+    pub pending_open: Option<usize>,
     /// The item and the place under the pointer, for drops.
     pub over: Option<usize>,
     pub over_place: Option<PathBuf>,
@@ -301,10 +314,15 @@ impl Files {
             cursor: iced::Point::ORIGIN,
             properties: None,
             drag: None,
+            dragging_paths: Vec::new(),
             drag_ask: false,
             incoming: false,
+            incoming_can_move: false,
+            last_under_at: None,
             landing: None,
             drop_ask: None,
+            last_click: None,
+            pending_open: None,
             over: None,
             over_place: None,
             gio,
@@ -405,6 +423,9 @@ impl Files {
     /// aren't on disk arrive later, through GIO.
     pub fn visit(&mut self, dir: PathBuf, hist: net::Hist) -> Task<Message> {
         self.drag = None;
+        self.pending_open = None;
+        self.last_click = None;
+        self.dragging_paths.clear();
         self.drop_search();
         if places::is_uri(&dir) {
             return self.visit_remote(dir, hist);
@@ -845,9 +866,23 @@ impl Files {
                 if i >= self.selected.len() {
                     return Task::none();
                 }
+                let plain = !self.modifiers.control() && !self.modifiers.shift();
+                let is_second = plain
+                    && self.last_click.is_some_and(|(prev, at, pos)| {
+                        prev == i
+                            && at.elapsed() < std::time::Duration::from_millis(400)
+                            && (self.cursor.x - pos.x).hypot(self.cursor.y - pos.y) <= 10.0
+                    });
+                if is_second {
+                    self.pending_open = Some(i);
+                    self.last_click = None;
+                } else {
+                    self.pending_open = None;
+                    self.last_click = plain.then_some((i, Instant::now(), self.cursor));
+                }
                 // Pressing on an already-selected item keeps the selection,
                 // so all of it can be dragged.
-                if self.selected[i] && !self.modifiers.control() && !self.modifiers.shift() {
+                if self.selected[i] && plain {
                     let several = self.selected.iter().filter(|s| **s).count() > 1;
                     self.press(i, several);
                     self.anchor = Some(i);
@@ -1088,10 +1123,14 @@ impl Files {
                         d.start = p;
                     }
                 }
+                if let Some((_, _, pos)) = &mut self.last_click {
+                    *pos = p;
+                }
                 Task::none()
             }
             Message::Dnd(event) => self.dnd(event),
-            Message::Opened(id) => iced::window::run(id, crossdrag::attach).discard(),
+            Message::Opened(id) => iced::window::run(id, crossdrag::attach).map(|_| Message::CrossAttached),
+            Message::CrossAttached => Task::none(),
             Message::Cross(event) => self.cross(event),
             Message::Under(spots, found) => {
                 self.hover(found.and_then(|i| spots.get(i)));

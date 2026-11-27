@@ -60,11 +60,22 @@ pub struct FileIcons {
     folder: std::cell::OnceCell<svg::Handle>,
 }
 
-const FOLDER: &str = include_str!("../../../assets/icons/files/folder.svg");
+pub const FOLDER_SVG: &str = include_str!("../../../assets/icons/files/folder.svg");
 
 impl FileIcons {
     pub fn load() -> Self {
         FileIcons { files: IconFiles::load(), cache: RefCell::new(HashMap::new()), folder: std::cell::OnceCell::new() }
+    }
+
+    /// Resolve the first matching icon file path from the icon theme (or absolute path).
+    pub fn icon_path(&self, names: &[String]) -> Option<std::path::PathBuf> {
+        names.iter().find_map(|n| {
+            if n.starts_with('/') {
+                Some(std::path::PathBuf::from(n)).filter(|p| p.is_file())
+            } else {
+                self.files.path(n)
+            }
+        })
     }
 
     fn handle(&self, names: &[String]) -> Option<Handle> {
@@ -73,7 +84,7 @@ impl FileIcons {
             return found.clone();
         }
         // An app may name its icon by file rather than by theme name.
-        let found = names.iter().find_map(|n| if n.starts_with('/') { Some(std::path::PathBuf::from(n)).filter(|p| p.is_file()) } else { self.files.path(n) }).map(|path| {
+        let found = self.icon_path(names).map(|path| {
             if is_vector(&path) { Handle::Vector(svg::Handle::from_path(path)) } else { Handle::Picture(image::Handle::from_path(path)) }
         });
         self.cache.borrow_mut().insert(key, found.clone());
@@ -83,7 +94,7 @@ impl FileIcons {
     /// The one Fellowship folder, gold in every theme, like the tree on
     /// the dock (Chris, 2026-11-18).
     pub fn folder<'a, M: 'a>(&self, size: f32) -> Element<'a, M> {
-        let handle = self.folder.get_or_init(|| svg::Handle::from_memory(FOLDER.as_bytes())).clone();
+        let handle = self.folder.get_or_init(|| svg::Handle::from_memory(FOLDER_SVG.as_bytes())).clone();
         svg(handle).width(size).height(size).into()
     }
 
