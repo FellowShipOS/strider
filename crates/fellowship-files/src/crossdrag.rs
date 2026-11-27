@@ -4,8 +4,9 @@
 //!
 //! Inside the window a drag is Strider's (dnd.rs). When the pointer leaves the
 //! window it is handed to the compositor, which takes the pointer from here
-//! on. Only copying is offered, and only copying is asked for of others: no
-//! drag between programs can move or remove anything.
+//! on. Copy and Move are advertised so web apps and Electron/Chromium drop
+//! targets that negotiate `move` accept the drop, while Strider never removes
+//! source files and only asks for copies on incoming drops.
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -27,7 +28,9 @@ use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum
 use wl_data_device_manager::DndAction;
 
 const URIS: &str = "text/uri-list";
-const TEXT: &str = "text/plain;charset=utf-8";
+const GNOME_FILES: &str = "x-special/gnome-copied-files";
+const TEXT_UTF8: &str = "text/plain;charset=utf-8";
+const TEXT: &str = "text/plain";
 /// The dragged picture's width and height.
 const ICON: usize = 48;
 /// A list of files longer than this isn't one.
@@ -274,8 +277,13 @@ impl Out {
         let Some(buffer) = self.buffer(&pixels) else { return false };
         let source = self.manager.create_data_source(&self.qh, ());
         source.offer(URIS.into());
+        source.offer(GNOME_FILES.into());
+        source.offer(TEXT_UTF8.into());
         source.offer(TEXT.into());
-        source.set_actions(DndAction::Copy);
+        // Offer Copy and Move so browsers and web apps whose drop targets
+        // negotiate `move` (e.g. Chrome/Electron dropEffect="move") accept the
+        // drop. Strider never deletes source files when a cross-app drag ends.
+        source.set_actions(DndAction::Copy | DndAction::Move);
         let icon = self.compositor.create_surface(&self.qh, ());
         self.device.start_drag(Some(&source), &self.window, Some(&icon), serial);
         if icon.version() >= 5 {
@@ -398,7 +406,15 @@ fn files(list: &[u8]) -> Vec<PathBuf> {
 fn contents(mime: &str, paths: &[PathBuf]) -> Option<Vec<u8>> {
     match mime {
         URIS => Some(paths.iter().map(|p| uri(p) + "\r\n").collect::<String>().into_bytes()),
-        TEXT => Some(paths.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join("\n").into_bytes()),
+        GNOME_FILES => {
+            let mut out = String::from("copy");
+            for p in paths {
+                out.push('\n');
+                out.push_str(&uri(p));
+            }
+            Some(out.into_bytes())
+        }
+        TEXT_UTF8 | TEXT => Some(paths.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join("\n").into_bytes()),
         _ => None,
     }
 }
@@ -582,6 +598,8 @@ mod tests {
     fn several_files_are_one_list() {
         let paths = [PathBuf::from("/a"), PathBuf::from("/b c")];
         assert_eq!(contents(URIS, &paths).unwrap(), b"file:///a\r\nfile:///b%20c\r\n");
+        assert_eq!(contents(GNOME_FILES, &paths).unwrap(), b"copy\nfile:///a\nfile:///b%20c");
+        assert_eq!(contents(TEXT_UTF8, &paths).unwrap(), b"/a\n/b c");
         assert_eq!(contents(TEXT, &paths).unwrap(), b"/a\n/b c");
         assert!(contents("image/png", &paths).is_none());
     }
