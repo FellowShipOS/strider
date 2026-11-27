@@ -175,6 +175,8 @@ pub struct Files {
     pub cursor: iced::Point,
     pub properties: Option<actions::Properties>,
     pub drag: Option<dnd::Drag>,
+    /// Middle-button drag handed to Wayland: ask what to do if dropped inside Strider.
+    pub drag_ask: bool,
     /// Files from another program are over the window.
     pub incoming: bool,
     /// Where files being dropped here are to go.
@@ -298,6 +300,7 @@ impl Files {
             cursor: iced::Point::ORIGIN,
             properties: None,
             drag: None,
+            drag_ask: false,
             incoming: false,
             landing: None,
             drop_ask: None,
@@ -865,7 +868,10 @@ impl Files {
                 self.press(i, false);
                 Task::none()
             }
-            Message::Open(i) => self.open(i),
+            Message::Open(i) => {
+                self.drag = None;
+                self.open(i)
+            }
             Message::OpenSelection => {
                 let picked: Vec<usize> = self.selected.iter().enumerate().filter(|(_, s)| **s).map(|(i, _)| i).collect();
                 // One folder opens here; files open in their apps.
