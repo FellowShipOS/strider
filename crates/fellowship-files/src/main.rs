@@ -107,6 +107,7 @@ pub enum Message {
     About,
     Act(actions::Action),
     CursorAt(iced::Point),
+    TouchDown(iced::Point),
     /// Escape that a text field kept for itself (renaming).
     EscapeCaptured,
     Dnd(dnd::Dnd),
@@ -403,6 +404,7 @@ impl Files {
     /// Show a place, changing Back and Forward as `hist` says. Places that
     /// aren't on disk arrive later, through GIO.
     pub fn visit(&mut self, dir: PathBuf, hist: net::Hist) -> Task<Message> {
+        self.drag = None;
         self.drop_search();
         if places::is_uri(&dir) {
             return self.visit_remote(dir, hist);
@@ -1079,6 +1081,15 @@ impl Files {
                 self.leave_window();
                 Task::none()
             }
+            Message::TouchDown(p) => {
+                self.cursor = p;
+                if let Some(d) = &mut self.drag {
+                    if !d.active {
+                        d.start = p;
+                    }
+                }
+                Task::none()
+            }
             Message::Dnd(event) => self.dnd(event),
             Message::Opened(id) => iced::window::run(id, crossdrag::attach).discard(),
             Message::Cross(event) => self.cross(event),
@@ -1142,6 +1153,11 @@ impl Files {
             iced::event::listen_with(|event, status, _| match event {
                 iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => Some(Message::CursorAt(position)),
                 iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left | iced::mouse::Button::Middle)) => {
+                    Some(Message::Dnd(dnd::Dnd::Released))
+                }
+                iced::Event::Touch(iced::touch::Event::FingerPressed { position, .. }) => Some(Message::TouchDown(position)),
+                iced::Event::Touch(iced::touch::Event::FingerMoved { position, .. }) => Some(Message::CursorAt(position)),
+                iced::Event::Touch(iced::touch::Event::FingerLifted { .. } | iced::touch::Event::FingerLost { .. }) => {
                     Some(Message::Dnd(dnd::Dnd::Released))
                 }
                 iced::Event::Keyboard(keyboard::Event::KeyPressed { key: Key::Named(Named::Escape), .. })

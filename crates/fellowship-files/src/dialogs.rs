@@ -541,7 +541,7 @@ pub fn progress(s: &Files) -> Option<Element<'_, Message>> {
 /// While dragging (non-Wayland fallback): what's being dragged, and what a drop
 /// would do, by the pointer. On Wayland the compositor draws the drag card.
 pub fn drag_label(s: &Files) -> Option<Element<'_, Message>> {
-    if s.incoming {
+    if s.incoming || crate::crossdrag::attached() {
         return None;
     }
     let d = s.dragging()?;

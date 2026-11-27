@@ -21,7 +21,7 @@ use wayland_client::backend::{Backend, ObjectId};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_pointer, wl_registry,
-    wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    wl_seat, wl_shm, wl_shm_pool, wl_surface, wl_touch,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop, event_created_child};
 
@@ -70,7 +70,10 @@ struct State {
     window: wl_surface::WlSurface,
     events: UnboundedSender<Event>,
     pointer: Option<wl_pointer::WlPointer>,
-    /// The last press on the window, which is what lets a drag start.
+    touch: Option<wl_touch::WlTouch>,
+    /// Active touch finger id when `press` came from `wl_touch::Down`.
+    touch_id: Option<i32>,
+    /// The last press on the window (pointer button or touch down), which lets a drag start.
     press: Option<u32>,
     drag: Option<Drag>,
     /// Offers named but not yet said to be a drag or the clipboard.
@@ -142,6 +145,8 @@ unsafe fn open(display: *mut std::ffi::c_void, surface: *mut std::ffi::c_void) -
         window: window.clone(),
         events: events.clone(),
         pointer: None,
+        touch: None,
+        touch_id: None,
         press: None,
         drag: None,
         offers: Vec::new(),
@@ -149,6 +154,10 @@ unsafe fn open(display: *mut std::ffi::c_void, surface: *mut std::ffi::c_void) -
         dropped: None,
     };
     queue.roundtrip(&mut state).map_err(|e| why(&e))?;
+    // Pre-warm the font system off the UI thread so the first drag card renders immediately.
+    let _ = std::thread::Builder::new().name("drag-fonts".into()).spawn(|| {
+        with_text_engine(|_| {});
+    });
     let state = Arc::new(Mutex::new(state));
     // SAFETY: a new descriptor, owned from here on.
     let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
@@ -755,12 +764,20 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
 impl Dispatch<wl_seat::WlSeat, ()> for State {
     fn event(state: &mut Self, seat: &wl_seat::WlSeat, event: wl_seat::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
         if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(caps) } = event {
-            let has = caps.contains(wl_seat::Capability::Pointer);
-            if has && state.pointer.is_none() {
+            let has_pointer = caps.contains(wl_seat::Capability::Pointer);
+            if has_pointer && state.pointer.is_none() {
                 state.pointer = Some(seat.get_pointer(qh, ()));
-            } else if !has {
+            } else if !has_pointer {
                 if let Some(pointer) = state.pointer.take().filter(|p| p.version() >= 3) {
                     pointer.release();
+                }
+            }
+            let has_touch = caps.contains(wl_seat::Capability::Touch);
+            if has_touch && state.touch.is_none() {
+                state.touch = Some(seat.get_touch(qh, ()));
+            } else if !has_touch {
+                if let Some(touch) = state.touch.take().filter(|t| t.version() >= 3) {
+                    touch.release();
                 }
             }
         }
@@ -770,8 +787,35 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
 impl Dispatch<wl_pointer::WlPointer, ()> for State {
     fn event(state: &mut Self, _: &wl_pointer::WlPointer, event: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         match event {
-            wl_pointer::Event::Button { serial, state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. } => state.press = Some(serial),
-            wl_pointer::Event::Button { .. } | wl_pointer::Event::Leave { .. } => state.press = None,
+            wl_pointer::Event::Button { serial, state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. } => {
+                state.press = Some(serial);
+                state.touch_id = None;
+            }
+            wl_pointer::Event::Button { .. } | wl_pointer::Event::Leave { .. } => {
+                if state.touch_id.is_none() {
+                    state.press = None;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_touch::WlTouch, ()> for State {
+    fn event(state: &mut Self, _: &wl_touch::WlTouch, event: wl_touch::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            wl_touch::Event::Down { serial, id, .. } => {
+                state.press = Some(serial);
+                state.touch_id = Some(id);
+            }
+            wl_touch::Event::Up { id, .. } if state.touch_id == Some(id) => {
+                state.press = None;
+                state.touch_id = None;
+            }
+            wl_touch::Event::Cancel => {
+                state.press = None;
+                state.touch_id = None;
+            }
             _ => {}
         }
     }
