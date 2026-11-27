@@ -1,7 +1,8 @@
 //! Dragging items within Strider, as old Nautilus did: within one disk a drag
 //! moves, between disks it copies; Ctrl copies, Shift moves, and Alt asks
 //! (Move Here, Copy Here, Link Here, Cancel). Drop onto a folder in the view,
-//! onto a place in the side pane, or onto empty space for the folder shown.
+//! onto a place in the side pane, onto another Strider window, or onto empty
+//! space for the folder shown.
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -9,9 +10,9 @@ use std::path::{Path, PathBuf};
 use iced::{Point, Task};
 
 use crate::actions::Direction;
-use crate::crossdrag::Event;
+use crate::crossdrag::{DragIcon, DropAction, Event};
 use crate::ops::{self, Job};
-use crate::{Files, Message};
+use crate::{Files, Message, Thumb};
 
 /// The pointer must travel this far before a press becomes a drag.
 const DRAG_START: f32 = 6.0;
@@ -86,20 +87,50 @@ impl Files {
         self.drag = Some(Drag { paths, active: false, start: self.cursor, collapse_to: collapse.then_some(i), ask: false });
     }
 
+    /// Pick the real icon or photo thumbnail to show in the Wayland drag preview.
+    fn drag_icon_for(&self, paths: &[PathBuf]) -> DragIcon {
+        let Some(first) = paths.first() else { return DragIcon::FallbackFile };
+        if let Some(Thumb::Ready { handle: iced::widget::image::Handle::Rgba { width, height, pixels, .. }, .. }) = self.thumbs.get(first) {
+            return DragIcon::Thumbnail { width: *width, height: *height, rgba: pixels.to_vec() };
+        }
+        let entry = self.visible.iter().find(|e| &e.path == first).or_else(|| self.all.iter().find(|e| &e.path == first));
+        if let Some(e) = entry {
+            if !e.icon.is_empty() {
+                if let Some(path) = self.icons.icon_path(&e.icon) {
+                    return DragIcon::IconFile(path);
+                }
+            }
+            if e.is_dir {
+                return DragIcon::Folder;
+            }
+            let names = self.mime.icon_names(&e.mime);
+            if let Some(path) = self.icons.icon_path(&names) {
+                return DragIcon::IconFile(path);
+            }
+        } else if first.is_dir() {
+            return DragIcon::Folder;
+        }
+        DragIcon::FallbackFile
+    }
+
     /// The pointer moved: far enough from a press, a drag begins.
     /// On Wayland, hand the drag straight to the compositor so the native drag
-    /// card and cursor feedback work seamlessly inside and outside Strider.
+    /// preview and cursor feedback work seamlessly inside and outside Strider.
     pub fn moved(&mut self) {
         if let Some(d) = &mut self.drag {
             if !d.active && (self.cursor.x - d.start.x).hypot(self.cursor.y - d.start.y) > DRAG_START {
                 d.active = true;
+                self.pending_open = None;
+                self.last_click = None;
             }
         }
         if let Some(d) = self.dragging() {
             if crate::crossdrag::attached() {
                 let ask = d.ask;
                 let paths = d.paths.clone();
-                if crate::crossdrag::start(&paths) {
+                let icon = self.drag_icon_for(&paths);
+                if crate::crossdrag::start(&paths, icon) {
+                    self.dragging_paths = paths;
                     self.drag_ask = ask;
                     self.drag = None;
                     self.over = None;
@@ -120,7 +151,9 @@ impl Files {
         if let Some(d) = self.dragging() {
             let ask = d.ask;
             let paths = d.paths.clone();
-            if crate::crossdrag::start(&paths) {
+            let icon = self.drag_icon_for(&paths);
+            if crate::crossdrag::start(&paths, icon) {
+                self.dragging_paths = paths;
                 self.drag_ask = ask;
                 self.drag = None;
                 self.over = None;
@@ -147,9 +180,9 @@ impl Files {
         }
     }
 
-    /// Where a Wayland drag over the window would land. External drops cannot
-    /// land in Trash (which would throw away the originals), and a dragged
-    /// folder cannot land on itself.
+    /// Where a Wayland drag over the window would land. Copy-only external
+    /// drops cannot land in Trash (which would throw away the originals), and
+    /// a dragged folder cannot land on itself.
     fn landing_place(&self) -> Option<PathBuf> {
         if !self.incoming {
             return None;
@@ -168,7 +201,7 @@ impl Files {
             (None, None) => self.dir.clone(),
         };
         let trash = crate::trash::is_trash_folder(&target) || (self.over_place.is_none() && self.in_trash());
-        if trash && own.is_none() {
+        if trash && own.is_none() && !self.incoming_can_move {
             return None;
         }
         (!crate::places::is_uri(&target)).then_some(target)
@@ -186,41 +219,60 @@ impl Files {
         if !self.incoming {
             return;
         }
-        (self.over, self.over_place) = match spot {
+        let next = match spot {
             Some(Spot::Item(i)) => (Some(*i), None),
             Some(Spot::Place(p)) => (None, Some(p.clone())),
             None => (None, None),
         };
+        if (self.over, &self.over_place) != (next.0, &next.1) {
+            self.over = next.0;
+            self.over_place = next.1;
+        }
     }
 
-    /// A drag between programs, over this window.
+    /// A drag between programs (or between two Strider windows), over this window.
     pub fn cross(&mut self, event: Event) -> Task<Message> {
         match event {
-            Event::Over(at) => {
+            Event::Over { at, can_move } => {
+                let first = !self.incoming;
                 self.incoming = true;
+                self.incoming_can_move = can_move;
                 self.cursor = at;
+                if !first && self.last_under_at.is_some_and(|p| (p.x - at.x).hypot(p.y - at.y) < 3.0) {
+                    return Task::none();
+                }
+                self.last_under_at = Some(at);
                 let spots = self.spots();
                 let ids = spots.iter().map(Spot::id).collect();
                 crate::under::find(at, ids).map(move |found| Message::Under(spots.clone(), found))
             }
             Event::Left => {
                 self.incoming = false;
+                self.incoming_can_move = false;
+                self.last_under_at = None;
                 self.over = None;
                 self.over_place = None;
+                Task::none()
+            }
+            Event::Ended => {
+                self.dragging_paths.clear();
                 Task::none()
             }
             Event::Dropped(own) => {
                 let target = self.landing_place();
                 let ask = std::mem::take(&mut self.drag_ask);
                 self.incoming = false;
+                self.incoming_can_move = false;
+                self.last_under_at = None;
                 self.over = None;
                 self.over_place = None;
+                self.dragging_paths.clear();
                 let Some(target) = target else {
                     crate::crossdrag::settle(false);
                     return Task::none();
                 };
                 match own {
-                    // Strider's own drag, landed inside Strider.
+                    // Strider's own drag, landed inside the same window.
                     Some(paths) => {
                         crate::crossdrag::settle(true);
                         if paths.contains(&target) || paths.iter().all(|p| p.parent() == Some(target.as_path())) {
@@ -249,16 +301,30 @@ impl Files {
                     }
                 }
             }
-            Event::Files(paths) => {
+            Event::Files { paths, action, can_move } => {
                 let Some(target) = self.landing.take() else { return Task::none() };
                 if paths.is_empty() {
                     self.notice("Only files on this computer can be dropped here.");
                     return Task::none();
                 }
-                if paths.iter().all(|p| p.parent() == Some(target.as_path())) {
+                if paths.contains(&target) || paths.iter().all(|p| p.parent() == Some(target.as_path())) {
                     return Task::none();
                 }
-                self.drop_as(Choice::Copy, paths, target)
+                if crate::trash::is_trash_folder(&target) && can_move {
+                    return self.run_job(Job::Trash(paths), Direction::Do);
+                }
+                let m = self.modifiers;
+                let choice = if m.alt() || action == DropAction::Ask {
+                    self.drop_ask = Some(Ask { paths, target, at: self.cursor });
+                    return Task::none();
+                } else if m.control() || action == DropAction::Copy {
+                    Choice::Copy
+                } else if m.shift() || (can_move && paths.iter().all(|p| same_disk(p, &target))) {
+                    Choice::Move
+                } else {
+                    Choice::Copy
+                };
+                self.drop_as(choice, paths, target)
             }
         }
     }
@@ -286,6 +352,7 @@ impl Files {
                 Task::none()
             }
             Dnd::MiddlePress(i) => {
+                self.pending_open = None;
                 if !self.selected.get(i).copied().unwrap_or(false) {
                     let _ = self.select_index(i);
                 }
@@ -297,8 +364,13 @@ impl Files {
             }
             Dnd::Released => {
                 let target = self.drop_target();
+                let pending_open = self.pending_open.take();
                 let Some(drag) = self.drag.take() else { return Task::none() };
                 if !drag.active {
+                    if let Some(i) = pending_open {
+                        self.last_click = None;
+                        return self.open(i);
+                    }
                     if let Some(i) = drag.collapse_to {
                         self.selected.fill(false);
                         if let Some(s) = self.selected.get_mut(i) {

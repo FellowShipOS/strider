@@ -413,9 +413,13 @@ fn icon_view(s: &Files) -> Element<'_, Message> {
         for (k, e) in s.visible.iter().enumerate().skip(r * cols).take(cols) {
             let i = k;
             let selected = s.selected.get(i).copied().unwrap_or(false);
+            let lifted = s.dragging_paths.contains(&e.path);
             let label: Element<'_, Message> = match rename_field(s, e) {
                 Some(field) => field,
-                None => text(fit(&e.name, per_line, 3)).size(13).align_x(Alignment::Center).width(Length::Fill).into(),
+                None => {
+                    let t = text(fit(&e.name, per_line, 3)).size(13).align_x(Alignment::Center).width(Length::Fill);
+                    if lifted { t.style(style::muted).into() } else { t.into() }
+                }
             };
             let mut cell = column![picture_or_icon(s, e, size), label]
                 .spacing(4)
@@ -429,11 +433,18 @@ fn icon_view(s: &Files) -> Element<'_, Message> {
                 cell = cell.push(text(folder::date_text(e.modified)).size(11).style(style::muted).align_x(Alignment::Center).width(Length::Fill));
             }
             let target = s.drop_target().as_deref() == Some(e.path.as_path());
-            let boxed = container(cell).id(Spot::Item(i).id()).width(width).height(height).padding(6).clip(true).style(move |t: &iced::Theme| if target { style::drop_target(t) } else { style::item(selected)(t) });
+            let boxed = container(cell).id(Spot::Item(i).id()).width(width).height(height).padding(6).clip(true).style(move |t: &iced::Theme| {
+                if target {
+                    style::drop_target(t)
+                } else if lifted {
+                    style::dragging_item(t)
+                } else {
+                    style::item(selected)(t)
+                }
+            });
             line = line.push(
                 mouse_area(boxed)
                     .on_press(Message::Select(i))
-                    .on_double_click(Message::Open(i))
                     .on_right_press(Message::Act(Action::Context(Some(i))))
                     .on_middle_press(Message::Dnd(Dnd::MiddlePress(i)))
                     .on_enter(Message::Dnd(Dnd::Over(i)))
@@ -499,14 +510,22 @@ fn list_view(s: &Files) -> Element<'_, Message> {
         .spacing(0)
         .align_y(Alignment::Center);
         let target = s.drop_target().as_deref() == Some(e.path.as_path());
-        let boxed = container(line).id(Spot::Item(i).id()).padding([0, 16]).height(h).align_y(Alignment::Center).width(Length::Fill).style(move |t: &iced::Theme| if target { style::drop_target(t) } else { style::row(i, selected)(t) });
+        let lifted = s.dragging_paths.contains(&e.path);
+        let boxed = container(line).id(Spot::Item(i).id()).padding([0, 16]).height(h).align_y(Alignment::Center).width(Length::Fill).style(move |t: &iced::Theme| {
+            if target {
+                style::drop_target(t)
+            } else if lifted {
+                style::dragging_row(t)
+            } else {
+                style::row(i, selected)(t)
+            }
+        });
         rows = rows.push(
             mouse_area(boxed)
                 .on_press(Message::Select(i))
-                .on_double_click(Message::Open(i))
                 .on_right_press(Message::Act(Action::Context(Some(i))))
                 .on_middle_press(Message::Dnd(Dnd::MiddlePress(i)))
-                    .on_enter(Message::Dnd(Dnd::Over(i)))
+                .on_enter(Message::Dnd(Dnd::Over(i)))
                 .on_exit(Message::Dnd(Dnd::Left(i))),
         );
     }

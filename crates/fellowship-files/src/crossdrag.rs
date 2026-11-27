@@ -2,21 +2,23 @@
 //! programs on Wayland, so this speaks `wl_data_device` itself, on the window's
 //! own connection with an event queue of its own, read on a thread.
 //!
-//! Inside the window a drag is Strider's (dnd.rs). When the pointer leaves the
-//! window it is handed to the compositor, which takes the pointer from here
-//! on. Copy and Move are advertised so web apps and Electron/Chromium drop
-//! targets that negotiate `move` accept the drop, while Strider never removes
-//! source files and only asks for copies on incoming drops.
+//! As soon as a drag begins in Strider, it is handed straight to the compositor
+//! with a 2× HiDPI translucent preview of the real file icon or photo thumbnail.
+//! Copy, Move and Ask are advertised so drops between Strider windows move by
+//! default on the same disk (and copy with Ctrl or across disks), while browsers
+//! and web apps accept the drop without Strider ever deleting source files.
 
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use iced::window::raw_window_handle::{RawDisplayHandle, RawWindowHandle};
+use tiny_skia::{Color, FillRule, FilterQuality, Mask, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
 use wayland_client::backend::{Backend, ObjectId};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
@@ -31,21 +33,42 @@ const URIS: &str = "text/uri-list";
 const GNOME_FILES: &str = "x-special/gnome-copied-files";
 const TEXT_UTF8: &str = "text/plain;charset=utf-8";
 const TEXT: &str = "text/plain";
-/// Buffer scale for the drag card when `wl_surface` v3+ is available.
+const BTN_LEFT: u32 = 0x110;
+const BTN_MIDDLE: u32 = 0x112;
+/// Buffer scale for the drag preview when `wl_surface` v3+ is available.
 const CARD_SCALE: i32 = 2;
 /// A list of files longer than this isn't one.
 const MAX_LIST: u64 = 16 * 1024 * 1024;
 
-/// What a drag over the window is doing.
+/// Negotiated action for an incoming Wayland drop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropAction {
+    Move,
+    Copy,
+    Ask,
+}
+
+/// Visual icon source for the drag preview surface.
+#[derive(Debug, Clone)]
+pub enum DragIcon {
+    Folder,
+    IconFile(PathBuf),
+    Thumbnail { width: u32, height: u32, rgba: Vec<u8> },
+    FallbackFile,
+}
+
+/// What a drag over or out of the window is doing.
 #[derive(Debug, Clone)]
 pub enum Event {
     /// Files are over the window, at this point in it.
-    Over(iced::Point),
+    Over { at: iced::Point, can_move: bool },
     Left,
     /// Let go over the window. `Some`: Strider's own drag, come back.
     Dropped(Option<Vec<PathBuf>>),
-    /// What was dropped by another program.
-    Files(Vec<PathBuf>),
+    /// What was dropped by another program or another Strider window.
+    Files { paths: Vec<PathBuf>, action: DropAction, can_move: bool },
+    /// An outgoing drag from this window finished or was cancelled.
+    Ended,
 }
 
 static OUT: OnceLock<Out> = OnceLock::new();
@@ -60,8 +83,9 @@ struct Out {
     shm: wl_shm::WlShm,
     manager: wl_data_device_manager::WlDataDeviceManager,
     device: wl_data_device::WlDataDevice,
-    state: Arc<Mutex<State>>,
+    shared: Arc<(Mutex<State>, Condvar)>,
     stop: OwnedFd,
+    wake: OwnedFd,
     thread: Mutex<Option<JoinHandle<()>>>,
     events: UnboundedSender<Event>,
 }
@@ -75,6 +99,8 @@ struct State {
     touch_id: Option<i32>,
     /// The last press on the window (pointer button or touch down), which lets a drag start.
     press: Option<u32>,
+    /// Incremented after every `dispatch_pending` pass on the background thread.
+    dispatch_gen: u64,
     drag: Option<Drag>,
     /// Offers named but not yet said to be a drag or the clipboard.
     offers: Vec<Offer>,
@@ -87,6 +113,8 @@ struct State {
 struct Offer {
     offer: wl_data_offer::WlDataOffer,
     files: bool,
+    source_actions: DndAction,
+    action: DndAction,
 }
 
 struct Drag {
@@ -106,6 +134,27 @@ impl Drag {
 
 fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn new_eventfd() -> Result<OwnedFd, String> {
+    // SAFETY: a new descriptor, owned from here on.
+    let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn signal_fd(fd: &OwnedFd) {
+    let one = 1u64.to_ne_bytes();
+    // SAFETY: eight bytes written to an eventfd we own.
+    unsafe { libc::write(fd.as_raw_fd(), one.as_ptr().cast(), one.len()) };
+}
+
+fn drain_fd(fd: &OwnedFd) {
+    let mut buf = [0u8; 8];
+    // SAFETY: draining a non-blocking eventfd we own.
+    unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
 }
 
 /// Hook into a window once it is open. Anything but Wayland, or a compositor
@@ -148,45 +197,57 @@ unsafe fn open(display: *mut std::ffi::c_void, surface: *mut std::ffi::c_void) -
         touch: None,
         touch_id: None,
         press: None,
+        dispatch_gen: 0,
         drag: None,
         offers: Vec::new(),
         over: None,
         dropped: None,
     };
     queue.roundtrip(&mut state).map_err(|e| why(&e))?;
-    // Pre-warm the font system off the UI thread so the first drag card renders immediately.
+    // Pre-warm the font system off the UI thread so the first drag preview renders immediately.
     let _ = std::thread::Builder::new().name("drag-fonts".into()).spawn(|| {
         with_text_engine(|_| {});
     });
-    let state = Arc::new(Mutex::new(state));
-    // SAFETY: a new descriptor, owned from here on.
-    let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error().to_string());
-    }
-    let stop = unsafe { OwnedFd::from_raw_fd(fd) };
+    let shared = Arc::new((Mutex::new(state), Condvar::new()));
+    let stop = new_eventfd()?;
+    let wake = new_eventfd()?;
     let stopped = stop.try_clone().map_err(|e| why(&e))?;
-    let shared = state.clone();
-    let thread = std::thread::Builder::new().name("drag-and-drop".into()).spawn(move || read(queue, &shared, &stopped)).map_err(|e| why(&e))?;
+    let woken = wake.try_clone().map_err(|e| why(&e))?;
+    let shared_bg = shared.clone();
+    let thread = std::thread::Builder::new()
+        .name("drag-and-drop".into())
+        .spawn(move || read(queue, &shared_bg, &stopped, &woken))
+        .map_err(|e| why(&e))?;
     *EVENTS.lock().unwrap_or_else(PoisonError::into_inner) = Some(receiver);
-    Ok(Out { connection, qh, window, compositor, shm, manager, device, state, stop, thread: Mutex::new(Some(thread)), events })
+    Ok(Out { connection, qh, window, compositor, shm, manager, device, shared, stop, wake, thread: Mutex::new(Some(thread)), events })
 }
 
 /// Read and handle events until told to stop or the connection goes.
-fn read(mut queue: EventQueue<State>, state: &Mutex<State>, stop: &OwnedFd) {
+fn read(mut queue: EventQueue<State>, shared: &(Mutex<State>, Condvar), stop: &OwnedFd, wake: &OwnedFd) {
+    let (mutex, cvar) = shared;
     loop {
-        if queue.dispatch_pending(&mut lock(state)).is_err() || queue.flush().is_err() {
-            return;
+        {
+            let mut st = lock(mutex);
+            if queue.dispatch_pending(&mut st).is_err() || queue.flush().is_err() {
+                cvar.notify_all();
+                return;
+            }
+            st.dispatch_gen = st.dispatch_gen.wrapping_add(1);
+            cvar.notify_all();
         }
         let Some(guard) = queue.prepare_read() else { continue };
         let mut fds = [
             libc::pollfd { fd: guard.connection_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: stop.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: wake.as_raw_fd(), events: libc::POLLIN, revents: 0 },
         ];
         // SAFETY: the array outlives the call and its length is right.
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 3, -1) };
         if fds[1].revents != 0 || (ready < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted) {
             return;
+        }
+        if fds[2].revents != 0 {
+            drain_fd(wake);
         }
         if ready > 0 && fds[0].revents != 0 {
             if let Err(wayland_client::backend::WaylandError::Protocol(_)) = guard.read() {
@@ -202,9 +263,7 @@ fn read(mut queue: EventQueue<State>, state: &Mutex<State>, stop: &OwnedFd) {
 /// Stop reading: the window is about to close its connection.
 pub fn stop() {
     let Some(out) = OUT.get() else { return };
-    let one = 1u64.to_ne_bytes();
-    // SAFETY: eight bytes, to an eventfd this owns.
-    unsafe { libc::write(out.stop.as_raw_fd(), one.as_ptr().cast(), one.len()) };
+    signal_fd(&out.stop);
     if let Some(thread) = out.thread.lock().unwrap_or_else(PoisonError::into_inner).take() {
         let _ = thread.join();
     }
@@ -214,7 +273,10 @@ pub fn stop() {
 pub fn events() -> impl iced::futures::Stream<Item = Event> {
     use iced::futures::StreamExt;
     let receiver = EVENTS.lock().unwrap_or_else(PoisonError::into_inner).take();
-    iced::futures::stream::iter(receiver).flatten()
+    iced::futures::stream::unfold(receiver, |mut rx| async move {
+        let event = rx.as_mut()?.next().await?;
+        Some((event, rx))
+    })
 }
 
 /// Whether the window has been hooked into.
@@ -223,19 +285,29 @@ pub fn attached() -> bool {
 }
 
 /// Hand a drag to the compositor. False when it can't be.
-pub fn start(paths: &[PathBuf]) -> bool {
-    OUT.get().is_some_and(|out| out.start(paths))
+pub fn start(paths: &[PathBuf], icon: DragIcon) -> bool {
+    OUT.get().is_some_and(|out| out.start(paths, icon))
 }
 
 /// The paths Strider is currently dragging through the compositor, if any.
 pub fn active_paths() -> Option<Vec<PathBuf>> {
-    OUT.get().and_then(|out| lock(&out.state).drag.as_ref().map(|d| d.paths.clone()))
+    OUT.get().and_then(|out| lock(&out.shared.0).drag.as_ref().map(|d| d.paths.clone()))
+}
+
+fn drop_action(action: DndAction) -> DropAction {
+    if action.contains(DndAction::Copy) {
+        DropAction::Copy
+    } else if action.contains(DndAction::Ask) {
+        DropAction::Ask
+    } else {
+        DropAction::Move
+    }
 }
 
 /// Take what was dropped: the files come later, as `Event::Files`.
 pub fn take() {
     let Some(out) = OUT.get() else { return };
-    let Some(Offer { offer, .. }) = lock(&out.state).dropped.take() else { return };
+    let Some(Offer { offer, source_actions, action, .. }) = lock(&out.shared.0).dropped.take() else { return };
     let mut ends = [0; 2];
     // SAFETY: pipe2 fills in both descriptors, owned from here on.
     if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
@@ -247,6 +319,8 @@ pub fn take() {
     let _ = out.connection.flush();
     drop(to);
     let (events, connection) = (out.events.clone(), out.connection.clone());
+    let negotiated = drop_action(action);
+    let can_move = source_actions.contains(DndAction::Move) || action.contains(DndAction::Move);
     // Off the main thread: the other program may be slow to write.
     std::thread::spawn(move || {
         let mut list = Vec::new();
@@ -254,15 +328,15 @@ pub fn take() {
         offer.finish();
         offer.destroy();
         let _ = connection.flush();
-        let files = if read.is_ok() { files(&list) } else { Vec::new() };
-        let _ = events.unbounded_send(Event::Files(files));
+        let paths = if read.is_ok() { files(&list) } else { Vec::new() };
+        let _ = events.unbounded_send(Event::Files { paths, action: negotiated, can_move });
     });
 }
 
 /// Turn down what was dropped, or finish with Strider's own.
 pub fn settle(taken: bool) {
     let Some(out) = OUT.get() else { return };
-    if let Some(Offer { offer, .. }) = lock(&out.state).dropped.take() {
+    if let Some(Offer { offer, .. }) = lock(&out.shared.0).dropped.take() {
         if taken {
             offer.finish();
         }
@@ -272,13 +346,25 @@ pub fn settle(taken: bool) {
 }
 
 impl Out {
-    fn start(&self, paths: &[PathBuf]) -> bool {
-        let mut state = lock(&self.state);
+    fn start(&self, paths: &[PathBuf], drag_icon: DragIcon) -> bool {
+        let (mutex, cvar) = &*self.shared;
+        let mut state = lock(mutex);
+        if state.press.is_none() {
+            // Wake the background queue thread so any wl_pointer::Button or
+            // wl_touch::Down already read by winit is dispatched before we give up.
+            let before_gen = state.dispatch_gen;
+            signal_fd(&self.wake);
+            let (st, _) = cvar
+                .wait_timeout_while(state, Duration::from_millis(25), |s| s.press.is_none() && s.dispatch_gen == before_gen)
+                .unwrap_or_else(PoisonError::into_inner);
+            state = st;
+        }
         let Some(serial) = state.press.take() else {
             tracing::debug!("no press to start a drag from");
             return false;
         };
-        tracing::debug!(serial, "drag handed to the compositor");
+        let is_touch = state.touch_id.is_some();
+        tracing::debug!(serial, is_touch, "drag handed to the compositor");
         if paths.is_empty() {
             return false;
         }
@@ -289,7 +375,7 @@ impl Out {
         let p = fellowship_theme::colours();
         let icon = self.compositor.create_surface(&self.qh, ());
         let scale = if icon.version() >= 3 { CARD_SCALE } else { 1 };
-        let card = drag_card(paths, scale, rgb(p.raised), rgb(p.accent), rgb(p.text), rgb(p.accent_text));
+        let card = drag_preview(paths, &drag_icon, scale, rgb(p.raised), rgb(p.accent), rgb(p.text), rgb(p.accent_text));
         let Some(buffer) = self.buffer(&card.pixels, card.width, card.height) else {
             icon.destroy();
             return false;
@@ -299,21 +385,31 @@ impl Out {
         source.offer(GNOME_FILES.into());
         source.offer(TEXT_UTF8.into());
         source.offer(TEXT.into());
-        // Offer Copy and Move so browsers and web apps whose drop targets
-        // negotiate `move` (e.g. Chrome/Electron dropEffect="move") accept the
-        // drop. Strider never deletes source files when a cross-app drag ends.
-        source.set_actions(DndAction::Copy | DndAction::Move);
+        // Offer Move, Copy and Ask so drops into another Strider window move
+        // by default on the same disk (and copy with Ctrl / across disks),
+        // while web apps negotiate Copy or Move cleanly. Strider never deletes
+        // source files when an external app finishes a drop.
+        source.set_actions(DndAction::Move | DndAction::Copy | DndAction::Ask);
         self.device.start_drag(Some(&source), &self.window, Some(&icon), serial);
         if scale > 1 {
             icon.set_buffer_scale(scale);
         }
+        let logical_w = card.width / scale;
+        let logical_h = card.height / scale;
+        let (ox, oy) = if is_touch {
+            // Float cleanly above the fingertip so the finger never hides the file.
+            (-(logical_w / 2), -(logical_h - 4))
+        } else {
+            // Center the file icon right under the cursor like macOS / GNOME / Windows.
+            (-(logical_w / 2), -card.icon_center_y)
+        };
         if icon.version() >= 5 {
             icon.attach(Some(&buffer), 0, 0);
-            icon.offset(12, 14);
+            icon.offset(ox, oy);
         } else {
-            icon.attach(Some(&buffer), 12, 14);
+            icon.attach(Some(&buffer), ox, oy);
         }
-        icon.damage(0, 0, card.width / scale, card.height / scale);
+        icon.damage(0, 0, logical_w, logical_h);
         icon.commit();
         state.drag = Some(Drag { source, icon, buffer, paths: paths.to_vec() });
         let _ = self.connection.flush();
@@ -343,6 +439,8 @@ fn rgb(c: fellowship_theme::Rgb) -> [u8; 3] {
 struct Card {
     width: i32,
     height: i32,
+    /// Logical Y center of the main icon, used as the pointer drag hotspot.
+    icon_center_y: i32,
     /// Premultiplied ARGB8888 (little-endian BGRA), as `wl_shm` expects.
     pixels: Vec<u8>,
 }
@@ -362,163 +460,201 @@ fn with_text_engine<R>(f: impl FnOnce(&mut TextEngine) -> R) -> R {
     f(&mut guard)
 }
 
-/// Premultiplied source-over blend of non-premultiplied `color` with alpha `a`
-/// onto little-endian premultiplied BGRA buffer `dst`.
-fn blend_px(dst: &mut [u8], w: usize, h: usize, x: i32, y: i32, color: [u8; 3], a: u8) {
-    if a == 0 || x < 0 || y < 0 || (x as usize) >= w || (y as usize) >= h {
-        return;
-    }
-    let idx = ((y as usize) * w + (x as usize)) * 4;
-    let sa = a as u32;
-    let inv = 255 - sa;
-    let sr = (color[0] as u32 * sa + 127) / 255;
-    let sg = (color[1] as u32 * sa + 127) / 255;
-    let sb = (color[2] as u32 * sa + 127) / 255;
-    let db = dst[idx] as u32;
-    let dg = dst[idx + 1] as u32;
-    let dr = dst[idx + 2] as u32;
-    let da = dst[idx + 3] as u32;
-    dst[idx] = (sb + (db * inv + 127) / 255).min(255) as u8;
-    dst[idx + 1] = (sg + (dg * inv + 127) / 255).min(255) as u8;
-    dst[idx + 2] = (sr + (dr * inv + 127) / 255).min(255) as u8;
-    dst[idx + 3] = (sa + (da * inv + 127) / 255).min(255) as u8;
+fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+    let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+    let k = r * 0.5522848;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
+    pb.line_to(x + w, y + h - r);
+    pb.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    pb.close();
+    pb.finish()
 }
 
-/// Signed distance to a rounded rectangle centered at `(cx, cy)` with half-extents `(hx, hy)` and corner radius `r`.
-fn sd_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
-    let qx = (px - cx).abs() - (hx - r);
-    let qy = (py - cy).abs() - (hy - r);
-    let outside = qx.max(0.0).hypot(qy.max(0.0));
-    let inside = qx.max(qy).min(0.0);
-    outside + inside - r
-}
-
-fn draw_rounded_rect(
-    dst: &mut [u8],
-    bw: usize,
-    bh: usize,
+fn fill_rounded_rect(
+    pixmap: &mut Pixmap,
     x: f32,
     y: f32,
     w: f32,
     h: f32,
     r: f32,
-    fill: [u8; 3],
-    fill_alpha: u8,
-    border: Option<([u8; 3], u8, f32)>,
+    color: [u8; 3],
+    alpha: u8,
+    transform: Transform,
 ) {
-    let cx = x + w * 0.5;
-    let cy = y + h * 0.5;
-    let hx = w * 0.5;
-    let hy = h * 0.5;
-    let x0 = (x.floor() as i32 - 2).max(0);
-    let y0 = (y.floor() as i32 - 2).max(0);
-    let x1 = ((x + w).ceil() as i32 + 2).min(bw as i32);
-    let y1 = ((y + h).ceil() as i32 + 2).min(bh as i32);
-    for py in y0..y1 {
-        for px in x0..x1 {
-            let d = sd_rounded_box(px as f32 + 0.5, py as f32 + 0.5, cx, cy, hx, hy, r);
-            if d > 1.0 {
-                continue;
-            }
-            let cov = (0.5 - d).clamp(0.0, 1.0);
-            let a = (fill_alpha as f32 * cov).round() as u8;
-            if a > 0 {
-                blend_px(dst, bw, bh, px, py, fill, a);
-            }
-            if let Some((bc, ba, thick)) = border {
-                if d > -thick - 1.0 {
-                    let outer = (0.5 - d).clamp(0.0, 1.0);
-                    let inner = (d + thick + 0.5).clamp(0.0, 1.0);
-                    let bcov = outer.min(inner);
-                    let alpha = (ba as f32 * bcov).round() as u8;
-                    if alpha > 0 {
-                        blend_px(dst, bw, bh, px, py, bc, alpha);
-                    }
-                }
-            }
-        }
-    }
+    let Some(path) = rounded_rect_path(x, y, w, h, r) else { return };
+    let mut paint = Paint::default();
+    paint.set_color(Color::from_rgba8(color[0], color[1], color[2], alpha));
+    paint.anti_alias = true;
+    pixmap.fill_path(&path, &paint, FillRule::Winding, transform, None);
 }
 
-fn draw_shadow(dst: &mut [u8], bw: usize, bh: usize, x: f32, y: f32, w: f32, h: f32, r: f32, spread: f32) {
-    let cx = x + w * 0.5;
-    let cy = y + h * 0.5;
-    let hx = w * 0.5;
-    let hy = h * 0.5;
-    let pad = spread.ceil() as i32 + 1;
-    let x0 = (x.floor() as i32 - pad).max(0);
-    let y0 = (y.floor() as i32 - pad).max(0);
-    let x1 = ((x + w).ceil() as i32 + pad).min(bw as i32);
-    let y1 = ((y + h).ceil() as i32 + pad).min(bh as i32);
-    for py in y0..y1 {
-        for px in x0..x1 {
-            let d = sd_rounded_box(px as f32 + 0.5, py as f32 + 0.5, cx, cy, hx, hy, r);
-            if d >= spread {
-                continue;
-            }
-            let t = if d <= 0.0 { 1.0 } else { 1.0 - d / spread };
-            let a = (78.0 * t * t).round() as u8;
-            if a > 0 {
-                blend_px(dst, bw, bh, px, py, [0, 0, 0], a);
-            }
-        }
-    }
+fn stroke_rounded_rect(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    color: [u8; 3],
+    alpha: u8,
+    width: f32,
+    transform: Transform,
+) {
+    let Some(path) = rounded_rect_path(x, y, w, h, r) else { return };
+    let mut paint = Paint::default();
+    paint.set_color(Color::from_rgba8(color[0], color[1], color[2], alpha));
+    paint.anti_alias = true;
+    let stroke = Stroke { width, ..Stroke::default() };
+    pixmap.stroke_path(&path, &paint, &stroke, transform, None);
 }
 
-fn draw_item_icon(dst: &mut [u8], bw: usize, bh: usize, ox: f32, oy: f32, s: f32, folder: bool) {
-    if folder {
-        // Warm gold folder matching Strider's folder icons.
-        let tab = [194, 150, 68];
-        let body = [224, 180, 92];
-        let rim = [242, 206, 128];
-        draw_rounded_rect(dst, bw, bh, ox + 1.0 * s, oy + 2.5 * s, 8.5 * s, 5.0 * s, 1.5 * s, tab, 255, None);
-        draw_rounded_rect(
-            dst,
-            bw,
-            bh,
-            ox + 1.0 * s,
-            oy + 5.5 * s,
-            18.0 * s,
-            12.5 * s,
-            2.2 * s,
-            body,
-            255,
-            Some((rim, 160, 0.9 * s)),
+/// Soft layered drop shadow under a rounded rectangle.
+fn draw_soft_shadow(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, s: f32, transform: Transform) {
+    for (spread, dy, alpha) in [(6.0, 4.0, 14u8), (4.0, 3.0, 22u8), (2.2, 1.8, 30u8), (0.8, 1.0, 34u8)] {
+        let sp = spread * s;
+        fill_rounded_rect(
+            pixmap,
+            x - sp,
+            y - sp * 0.6 + dy * s,
+            w + sp * 2.0,
+            h + sp * 1.6,
+            r + sp * 0.7,
+            [0, 0, 0],
+            alpha,
+            transform,
         );
-    } else {
-        // Crisp document sheet with a folded corner and subtle text lines.
-        let paper = [234, 238, 236];
-        let fold = [184, 194, 190];
-        let rule = [142, 152, 148];
-        let sx = (ox + 3.0 * s).round() as i32;
-        let sy = (oy + 1.5 * s).round() as i32;
-        let sw = (14.0 * s).round() as i32;
-        let sh = (17.0 * s).round() as i32;
-        let cut = (4.5 * s).round() as i32;
-        for dy in 0..sh {
-            for dx in 0..sw {
-                let in_corner = dx > sw - cut && dy < cut && (dx - (sw - cut)) + (cut - dy) > cut;
-                if in_corner {
-                    continue;
-                }
-                let on_fold = dx >= sw - cut && dy < cut;
-                let c = if on_fold { fold } else { paper };
-                blend_px(dst, bw, bh, sx + dx, sy + dy, c, 250);
-            }
-        }
-        // Subtle content lines inside the sheet.
-        for (row_idx, frac) in [(0, 0.56f32), (1, 0.68), (2, 0.45)] {
-            let ly = sy + ((7.0 + row_idx as f32 * 3.0) * s).round() as i32;
-            let lh = (1.2 * s).round().max(1.0) as i32;
-            let lx0 = sx + (2.4 * s).round() as i32;
-            let lw = ((sw as f32 - 4.8 * s) * frac).round() as i32;
-            for yy in ly..ly + lh {
-                for xx in lx0..lx0 + lw {
-                    blend_px(dst, bw, bh, xx, yy, rule, 210);
-                }
-            }
-        }
     }
+}
+
+fn render_svg_to_pixmap(svg_bytes: &[u8], size_px: u32) -> Option<Pixmap> {
+    let opts = resvg::usvg::Options::default();
+    let tree = resvg::usvg::Tree::from_data(svg_bytes, &opts).ok()?;
+    let sz = tree.size();
+    if sz.width() <= 0.0 || sz.height() <= 0.0 {
+        return None;
+    }
+    let mut pm = Pixmap::new(size_px, size_px)?;
+    let k = (size_px as f32 / sz.width()).min(size_px as f32 / sz.height());
+    let dx = (size_px as f32 - sz.width() * k) * 0.5;
+    let dy = (size_px as f32 - sz.height() * k) * 0.5;
+    resvg::render(&tree, Transform::from_scale(k, k).post_translate(dx, dy), &mut pm.as_mut());
+    Some(pm)
+}
+
+fn rgba_to_pixmap(width: u32, height: u32, rgba: &[u8]) -> Option<Pixmap> {
+    if width == 0 || height == 0 || rgba.len() != (width * height * 4) as usize {
+        return None;
+    }
+    let mut pm = Pixmap::new(width, height)?;
+    let dst = pm.data_mut();
+    for (src, out) in rgba.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        let a = src[3] as u32;
+        out[0] = ((src[0] as u32 * a + 127) / 255) as u8;
+        out[1] = ((src[1] as u32 * a + 127) / 255) as u8;
+        out[2] = ((src[2] as u32 * a + 127) / 255) as u8;
+        out[3] = src[3];
+    }
+    Some(pm)
+}
+
+fn render_fallback_file_pixmap(size_px: u32) -> Option<Pixmap> {
+    // Clean vector document sheet with folded corner, rendered via tiny-skia.
+    let mut pm = Pixmap::new(size_px, size_px)?;
+    let s = size_px as f32 / 64.0;
+    let x = 11.0 * s;
+    let y = 5.0 * s;
+    let w = 42.0 * s;
+    let h = 54.0 * s;
+    let fold = 13.0 * s;
+    let r = 4.5 * s;
+
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - fold, y);
+    pb.line_to(x + w, y + fold);
+    pb.line_to(x + w, y + h - r);
+    pb.quad_to(x + w, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.quad_to(x, y + h, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.quad_to(x, y, x + r, y);
+    pb.close();
+    if let Some(sheet) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(Color::from_rgba8(238, 241, 240, 250));
+        paint.anti_alias = true;
+        pm.fill_path(&sheet, &paint, FillRule::Winding, Transform::identity(), None);
+        let mut edge = Paint::default();
+        edge.set_color(Color::from_rgba8(170, 178, 175, 220));
+        edge.anti_alias = true;
+        pm.stroke_path(&sheet, &edge, &Stroke { width: 1.2 * s, ..Stroke::default() }, Transform::identity(), None);
+    }
+    let mut fp = PathBuilder::new();
+    fp.move_to(x + w - fold, y);
+    fp.line_to(x + w - fold, y + fold - 2.0 * s);
+    fp.quad_to(x + w - fold, y + fold, x + w - fold + 2.0 * s, y + fold);
+    fp.line_to(x + w, y + fold);
+    fp.close();
+    if let Some(corner) = fp.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(Color::from_rgba8(192, 200, 196, 255));
+        paint.anti_alias = true;
+        pm.fill_path(&corner, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+    for (row, frac) in [(0, 0.62f32), (1, 0.72), (2, 0.48)] {
+        let ly = y + (24.0 + row as f32 * 8.0) * s;
+        fill_rounded_rect(&mut pm, x + 8.0 * s, ly, (w - 16.0 * s) * frac, 3.0 * s, 1.5 * s, [145, 155, 150], 190, Transform::identity());
+    }
+    Some(pm)
+}
+
+fn render_icon_pixmap(icon: &DragIcon, size_px: u32) -> (Option<Pixmap>, bool) {
+    match icon {
+        DragIcon::Folder => (render_svg_to_pixmap(crate::icons::FOLDER_SVG.as_bytes(), size_px), false),
+        DragIcon::Thumbnail { width, height, rgba } => (rgba_to_pixmap(*width, *height, rgba), true),
+        DragIcon::IconFile(path) => {
+            let is_svg = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz"));
+            let pm = if is_svg {
+                std::fs::read(path).ok().and_then(|bytes| render_svg_to_pixmap(&bytes, size_px))
+            } else {
+                image::open(path).ok().and_then(|img| {
+                    let rgba = img.to_rgba8();
+                    rgba_to_pixmap(rgba.width(), rgba.height(), rgba.as_raw())
+                })
+            };
+            (pm.or_else(|| render_fallback_file_pixmap(size_px)), false)
+        }
+        DragIcon::FallbackFile => (render_fallback_file_pixmap(size_px), false),
+    }
+}
+
+fn blend_rgba_px(pm: &mut Pixmap, x: i32, y: i32, color: [u8; 3], a: u8) {
+    let w = pm.width() as i32;
+    let h = pm.height() as i32;
+    if a == 0 || x < 0 || y < 0 || x >= w || y >= h {
+        return;
+    }
+    let idx = ((y * w + x) * 4) as usize;
+    let data = pm.data_mut();
+    let sa = a as u32;
+    let inv = 255 - sa;
+    let sr = (color[0] as u32 * sa + 127) / 255;
+    let sg = (color[1] as u32 * sa + 127) / 255;
+    let sb = (color[2] as u32 * sa + 127) / 255;
+    data[idx] = (sr + (data[idx] as u32 * inv + 127) / 255).min(255) as u8;
+    data[idx + 1] = (sg + (data[idx + 1] as u32 * inv + 127) / 255).min(255) as u8;
+    data[idx + 2] = (sb + (data[idx + 2] as u32 * inv + 127) / 255).min(255) as u8;
+    data[idx + 3] = (sa + (data[idx + 3] as u32 * inv + 127) / 255).min(255) as u8;
 }
 
 fn shape_text(engine: &mut TextEngine, label: &str, size: f32, bold: bool) -> (cosmic_text::Buffer, f32) {
@@ -534,16 +670,7 @@ fn shape_text(engine: &mut TextEngine, label: &str, size: f32, bold: bool) -> (c
     (buf, width)
 }
 
-fn draw_text_buf(
-    engine: &mut TextEngine,
-    buf: &cosmic_text::Buffer,
-    dst: &mut [u8],
-    bw: usize,
-    bh: usize,
-    ox: f32,
-    oy: f32,
-    colour: [u8; 3],
-) {
+fn draw_text_buf(engine: &mut TextEngine, buf: &cosmic_text::Buffer, pm: &mut Pixmap, ox: f32, oy: f32, colour: [u8; 3]) {
     let color = cosmic_text::Color::rgb(colour[0], colour[1], colour[2]);
     buf.draw(&mut engine.fonts, &mut engine.swash, color, |gx, gy, w, h, c| {
         if c.a() == 0 {
@@ -553,7 +680,7 @@ fn draw_text_buf(
         let py0 = oy.round() as i32 + gy;
         for dy in 0..h as i32 {
             for dx in 0..w as i32 {
-                blend_px(dst, bw, bh, px0 + dx, py0 + dy, [c.r(), c.g(), c.b()], c.a());
+                blend_rgba_px(pm, px0 + dx, py0 + dy, [c.r(), c.g(), c.b()], c.a());
             }
         }
     });
@@ -568,10 +695,12 @@ fn truncate_name(name: &str, max_chars: usize) -> String {
     out
 }
 
-/// A crisp, translucent HiDPI drag card showing the file/folder icon, filename,
-/// and item count badge when dragging multiple items.
-fn drag_card(
+/// Native OS drag preview: translucent real file/folder icon (or rounded photo
+/// thumbnail) centered cleanly above a frosted filename pill, with fanned
+/// stacked cards and a gold count badge for multi-file drags.
+fn drag_preview(
     paths: &[PathBuf],
+    drag_icon: &DragIcon,
     scale: i32,
     fill: [u8; 3],
     accent: [u8; 3],
@@ -579,7 +708,7 @@ fn drag_card(
     on_accent: [u8; 3],
 ) -> Card {
     let s = scale.max(1) as f32;
-    let folder = paths.first().is_some_and(|p| p.is_dir());
+    let folder = matches!(drag_icon, DragIcon::Folder) || paths.first().is_some_and(|p| p.is_dir());
     let count = paths.len();
     let raw_name = paths
         .first()
@@ -587,94 +716,121 @@ fn drag_card(
         .map(|n| n.to_string_lossy().into_owned())
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| if folder { "Folder".into() } else { "File".into() });
-    let label = truncate_name(&raw_name, 26);
+    let label = truncate_name(&raw_name, 22);
     let badge_str = (count > 1).then(|| if count > 99 { "99+".into() } else { count.to_string() });
 
     let (label_buf, label_w, badge) = with_text_engine(|eng| {
-        let (lb, lw) = shape_text(eng, &label, 13.0 * s, false);
+        let (lb, lw) = shape_text(eng, &label, 12.5 * s, false);
         let badge = badge_str.as_ref().map(|b| shape_text(eng, b, 11.5 * s, true));
         (lb, lw, badge)
     });
 
-    let pad_l = 5.0 * s;
-    let pad_t = 4.0 * s;
-    let pad_r = 7.0 * s;
-    let pad_b = 9.0 * s;
-    let stack_dx = if count > 1 { 3.5 * s } else { 0.0 };
-    let stack_dy = if count > 1 { 3.5 * s } else { 0.0 };
+    let pad_x = 14.0 * s;
+    let pad_top = 12.0 * s;
+    let pad_bottom = 12.0 * s;
+    let icon_box = 56.0 * s;
+    let label_gap = 6.0 * s;
+    let pill_h = 24.0 * s;
+    let pill_w = (label_w + 18.0 * s).clamp(72.0 * s, 184.0 * s);
 
-    let card_h = 36.0 * s;
-    let icon_w = 20.0 * s;
-    let badge_w = badge.as_ref().map(|(_, bw)| (*bw + 12.0 * s).max(20.0 * s)).unwrap_or(0.0);
-    let badge_gap = if badge.is_some() { 8.0 * s } else { 0.0 };
-    let inner_w = 10.0 * s + icon_w + 8.0 * s + label_w.min(185.0 * s) + badge_gap + badge_w + 11.0 * s;
-    let card_w = inner_w.clamp(112.0 * s, 272.0 * s);
+    let content_w = pill_w.max(icon_box + 24.0 * s);
+    let logical_w = ((content_w + pad_x * 2.0) / s).ceil() as i32;
+    let logical_h = ((pad_top + icon_box + label_gap + pill_h + pad_bottom) / s).ceil() as i32;
+    let bw = (logical_w * scale) as u32;
+    let bh = (logical_h * scale) as u32;
+    let mut pm = Pixmap::new(bw, bh).expect("non-zero drag preview pixmap");
 
-    let logical_w = ((pad_l + card_w + stack_dx + pad_r) / s).ceil() as i32;
-    let logical_h = ((pad_t + card_h + stack_dy + pad_b) / s).ceil() as i32;
-    let bw = (logical_w * scale) as usize;
-    let bh = (logical_h * scale) as usize;
-    let mut pixels = vec![0u8; bw * bh * 4];
+    let cx = bw as f32 * 0.5;
+    let icon_x = cx - icon_box * 0.5;
+    let icon_y = pad_top;
+    let icon_cy = icon_y + icon_box * 0.5;
 
-    let radius = 9.0 * s;
     let border_col = [
         ((fill[0] as u16 + accent[0] as u16 * 2) / 3) as u8,
         ((fill[1] as u16 + accent[1] as u16 * 2) / 3) as u8,
         ((fill[2] as u16 + accent[2] as u16 * 2) / 3) as u8,
     ];
 
+    // Multi-file drag: subtle fanned translucent stack behind the front icon.
     if count > 1 {
-        draw_shadow(&mut pixels, bw, bh, pad_l + stack_dx, pad_t + stack_dy + 2.0 * s, card_w, card_h, radius, 5.0 * s);
-        draw_rounded_rect(
-            &mut pixels,
-            bw,
-            bh,
-            pad_l + stack_dx,
-            pad_t + stack_dy,
-            card_w,
-            card_h,
-            radius,
-            fill,
-            210,
-            Some((border_col, 175, 1.0 * s)),
-        );
+        let card_s = icon_box * 0.92;
+        let rx = cx - card_s * 0.5;
+        let ry = icon_cy - card_s * 0.5;
+        let angles: &[f32] = if count >= 3 { &[-7.5, 6.5] } else { &[6.5] };
+        for &deg in angles {
+            let rot = Transform::from_rotate_at(deg, cx, icon_cy);
+            draw_soft_shadow(&mut pm, rx, ry, card_s, card_s, 10.0 * s, s, rot);
+            fill_rounded_rect(&mut pm, rx, ry, card_s, card_s, 10.0 * s, fill, 170, rot);
+            stroke_rounded_rect(&mut pm, rx, ry, card_s, card_s, 10.0 * s, border_col, 165, 1.0 * s, rot);
+        }
     }
 
-    draw_shadow(&mut pixels, bw, bh, pad_l, pad_t + 2.5 * s, card_w, card_h, radius, 5.5 * s);
-    draw_rounded_rect(
-        &mut pixels,
-        bw,
-        bh,
-        pad_l,
-        pad_t,
-        card_w,
-        card_h,
-        radius,
-        fill,
-        238,
-        Some((border_col, 240, 1.1 * s)),
-    );
-
-    let icon_x = pad_l + 9.0 * s;
-    let icon_y = pad_t + (card_h - icon_w) * 0.5;
-    draw_item_icon(&mut pixels, bw, bh, icon_x, icon_y, s, folder);
-
-    let text_x = icon_x + icon_w + 8.0 * s;
-    let text_y = pad_t + (card_h - 13.0 * s * 1.25) * 0.5;
-    with_text_engine(|eng| {
-        draw_text_buf(eng, &label_buf, &mut pixels, bw, bh, text_x, text_y, text_col);
-        if let Some((ref bbuf, b_text_w)) = badge {
-            let pill_h = 20.0 * s;
-            let pill_x = pad_l + card_w - 9.0 * s - badge_w;
-            let pill_y = pad_t + (card_h - pill_h) * 0.5;
-            draw_rounded_rect(&mut pixels, bw, bh, pill_x, pill_y, badge_w, pill_h, pill_h * 0.5, accent, 255, None);
-            let bx = pill_x + (badge_w - b_text_w) * 0.5;
-            let by = pill_y + (pill_h - 11.5 * s * 1.25) * 0.5;
-            draw_text_buf(eng, bbuf, &mut pixels, bw, bh, bx, by, on_accent);
+    // Main icon or photo thumbnail, softly shadowed and slightly translucent
+    // so drop targets remain visible underneath.
+    let (icon_pm, is_thumb) = render_icon_pixmap(drag_icon, icon_box.round() as u32);
+    if let Some(src) = icon_pm {
+        let sw = src.width() as f32;
+        let sh = src.height() as f32;
+        let k = (icon_box / sw).min(icon_box / sh);
+        let dw = sw * k;
+        let dh = sh * k;
+        let dx = cx - dw * 0.5;
+        let dy = icon_cy - dh * 0.5;
+        if is_thumb {
+            let r = 8.0 * s;
+            draw_soft_shadow(&mut pm, dx, dy, dw, dh, r, s, Transform::identity());
+            let mut mask = Mask::new(bw, bh);
+            if let (Some(m), Some(clip)) = (mask.as_mut(), rounded_rect_path(dx, dy, dw, dh, r)) {
+                m.fill_path(&clip, FillRule::Winding, true, Transform::identity());
+            }
+            let paint = PixmapPaint { opacity: 0.90, quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
+            pm.draw_pixmap(0, 0, src.as_ref(), &paint, Transform::from_scale(k, k).post_translate(dx, dy), mask.as_ref());
+            stroke_rounded_rect(&mut pm, dx, dy, dw, dh, r, [255, 255, 255], 70, 1.0 * s, Transform::identity());
+        } else {
+            // Subtle ambient shadow directly beneath the icon silhouette.
+            draw_soft_shadow(&mut pm, dx + 4.0 * s, dy + 6.0 * s, (dw - 8.0 * s).max(12.0 * s), (dh - 10.0 * s).max(12.0 * s), 10.0 * s, s, Transform::identity());
+            let paint = PixmapPaint { opacity: 0.88, quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
+            pm.draw_pixmap(0, 0, src.as_ref(), &paint, Transform::from_scale(k, k).post_translate(dx, dy), None);
         }
-    });
+    }
 
-    Card { width: bw as i32, height: bh as i32, pixels }
+    // Count pill badge at the top-right corner of the icon for multi-file drags.
+    if let Some((ref bbuf, b_text_w)) = badge {
+        let bh_pill = 21.0 * s;
+        let bw_pill = (b_text_w + 13.0 * s).max(21.0 * s);
+        let bx = (icon_x + icon_box - bw_pill * 0.45).min(bw as f32 - bw_pill - 3.0 * s);
+        let by = (icon_y - 4.0 * s).max(2.0 * s);
+        draw_soft_shadow(&mut pm, bx, by, bw_pill, bh_pill, bh_pill * 0.5, s * 0.7, Transform::identity());
+        fill_rounded_rect(&mut pm, bx, by, bw_pill, bh_pill, bh_pill * 0.5, accent, 250, Transform::identity());
+        stroke_rounded_rect(&mut pm, bx, by, bw_pill, bh_pill, bh_pill * 0.5, fill, 220, 1.2 * s, Transform::identity());
+        let tx = bx + (bw_pill - b_text_w) * 0.5;
+        let ty = by + (bh_pill - 11.5 * s * 1.25) * 0.5;
+        with_text_engine(|eng| draw_text_buf(eng, bbuf, &mut pm, tx, ty, on_accent));
+    }
+
+    // Frosted filename label pill centered directly underneath the icon.
+    let pill_x = cx - pill_w * 0.5;
+    let pill_y = icon_y + icon_box + label_gap;
+    let pill_r = 8.0 * s;
+    draw_soft_shadow(&mut pm, pill_x, pill_y, pill_w, pill_h, pill_r, s * 0.8, Transform::identity());
+    fill_rounded_rect(&mut pm, pill_x, pill_y, pill_w, pill_h, pill_r, fill, 224, Transform::identity());
+    stroke_rounded_rect(&mut pm, pill_x, pill_y, pill_w, pill_h, pill_r, border_col, 195, 1.0 * s, Transform::identity());
+    let tx = cx - label_w.min(pill_w - 14.0 * s) * 0.5;
+    let ty = pill_y + (pill_h - 12.5 * s * 1.25) * 0.5;
+    with_text_engine(|eng| draw_text_buf(eng, &label_buf, &mut pm, tx, ty, text_col));
+
+    // Convert premultiplied RGBA -> little-endian premultiplied BGRA for wl_shm::Format::Argb8888.
+    let mut pixels = pm.take();
+    for px in pixels.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+
+    Card {
+        width: bw as i32,
+        height: bh as i32,
+        icon_center_y: (icon_cy / s).round() as i32,
+        pixels,
+    }
 }
 
 /// A file's address as `text/uri-list` has it: every byte but the plainest
@@ -787,11 +943,18 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
 impl Dispatch<wl_pointer::WlPointer, ()> for State {
     fn event(state: &mut Self, _: &wl_pointer::WlPointer, event: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         match event {
-            wl_pointer::Event::Button { serial, state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. } => {
+            wl_pointer::Event::Button { serial, button, state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. }
+                if button == BTN_LEFT || button == BTN_MIDDLE =>
+            {
                 state.press = Some(serial);
                 state.touch_id = None;
             }
-            wl_pointer::Event::Button { .. } | wl_pointer::Event::Leave { .. } => {
+            wl_pointer::Event::Button { button, .. } if button == BTN_LEFT || button == BTN_MIDDLE => {
+                if state.touch_id.is_none() {
+                    state.press = None;
+                }
+            }
+            wl_pointer::Event::Leave { .. } => {
                 if state.touch_id.is_none() {
                     state.press = None;
                 }
@@ -846,6 +1009,7 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for State {
                 if let Some(drag) = state.drag.take() {
                     drag.end();
                 }
+                state.say(Event::Ended);
             }
             _ => {}
         }
@@ -862,7 +1026,9 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            wl_data_device::Event::DataOffer { id } => state.offers.push(Offer { offer: id, files: false }),
+            wl_data_device::Event::DataOffer { id } => {
+                state.offers.push(Offer { offer: id, files: false, source_actions: DndAction::empty(), action: DndAction::empty() });
+            }
             // The clipboard: winit's business.
             wl_data_device::Event::Selection { id: Some(id) } => {
                 state.offers.retain(|o| o.offer != id);
@@ -877,16 +1043,18 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
                     return;
                 }
                 offer.offer.accept(serial, Some(URIS.into()));
-                if state.drag.is_some() {
-                    offer.offer.set_actions(DndAction::Copy | DndAction::Move, DndAction::Move);
-                } else {
-                    offer.offer.set_actions(DndAction::Copy, DndAction::Copy);
-                }
+                // Move is the default action for file drops (including between
+                // two Strider windows); sources that only allow Copy negotiate
+                // Copy automatically, and Ctrl/Shift/Alt override in the compositor.
+                offer.offer.set_actions(DndAction::Move | DndAction::Copy | DndAction::Ask, DndAction::Move);
+                let can_move = state.drag.is_some() || offer.source_actions.contains(DndAction::Move);
                 state.over = Some(offer);
-                state.say(Event::Over(iced::Point::new(x as f32, y as f32)));
+                state.say(Event::Over { at: iced::Point::new(x as f32, y as f32), can_move });
             }
             wl_data_device::Event::Motion { x, y, .. } if state.over.is_some() => {
-                state.say(Event::Over(iced::Point::new(x as f32, y as f32)));
+                let can_move = state.drag.is_some()
+                    || state.over.as_ref().is_some_and(|o| o.source_actions.contains(DndAction::Move));
+                state.say(Event::Over { at: iced::Point::new(x as f32, y as f32), can_move });
             }
             wl_data_device::Event::Drop => {
                 if let Some(offer) = state.over.take() {
@@ -916,6 +1084,16 @@ impl State {
     fn say(&self, event: Event) {
         let _ = self.events.unbounded_send(event);
     }
+
+    fn find_offer_mut(&mut self, offer: &wl_data_offer::WlDataOffer) -> Option<&mut Offer> {
+        if let Some(o) = self.over.as_mut().filter(|o| &o.offer == offer) {
+            return Some(o);
+        }
+        if let Some(o) = self.dropped.as_mut().filter(|o| &o.offer == offer) {
+            return Some(o);
+        }
+        self.offers.iter_mut().find(|o| &o.offer == offer)
+    }
 }
 
 impl Dispatch<wl_data_offer::WlDataOffer, ()> for State {
@@ -927,10 +1105,18 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_data_offer::Event::Offer { mime_type } = event {
-            if let Some(o) = state.offers.iter_mut().find(|o| &o.offer == offer) {
+        let Some(o) = state.find_offer_mut(offer) else { return };
+        match event {
+            wl_data_offer::Event::Offer { mime_type } => {
                 o.files |= mime_type == URIS;
             }
+            wl_data_offer::Event::SourceActions { source_actions: WEnum::Value(a) } => {
+                o.source_actions = a;
+            }
+            wl_data_offer::Event::Action { dnd_action: WEnum::Value(a) } => {
+                o.action = a;
+            }
+            _ => {}
         }
     }
 }
@@ -977,9 +1163,14 @@ mod tests {
     fn the_picture_fills_its_buffer_and_is_not_blank() {
         let single = [PathBuf::from("/tmp/clade session")];
         let several = [PathBuf::from("/tmp/a.txt"), PathBuf::from("/tmp/b.txt")];
-        for (paths, scale) in [(single.as_slice(), 1), (single.as_slice(), 2), (several.as_slice(), 2)] {
-            let c = drag_card(paths, scale, [30, 40, 35], [200, 170, 90], [235, 240, 235], [20, 25, 22]);
+        for (paths, icon, scale) in [
+            (single.as_slice(), DragIcon::FallbackFile, 1),
+            (single.as_slice(), DragIcon::Folder, 2),
+            (several.as_slice(), DragIcon::FallbackFile, 2),
+        ] {
+            let c = drag_preview(paths, &icon, scale, [30, 40, 35], [200, 170, 90], [235, 240, 235], [20, 25, 22]);
             assert!(c.width > 0 && c.height > 0);
+            assert!(c.icon_center_y > 0);
             assert_eq!(c.pixels.len(), (c.width * c.height * 4) as usize);
             assert!(c.pixels.chunks(4).any(|px| px[3] > 200));
             assert_eq!(c.pixels[3], 0, "the outer corner is clear");

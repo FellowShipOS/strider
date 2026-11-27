@@ -193,3 +193,24 @@ pub fn drop_target(_: &Theme) -> container::Style {
         ..Default::default()
     }
 }
+
+/// An item currently lifted in a drag-and-drop operation.
+pub fn dragging_item(_: &Theme) -> container::Style {
+    let p = colours();
+    container::Style {
+        background: Some(Background::Color(Color { a: 0.25, ..c(p.surface) })),
+        border: Border { color: Color { a: 0.35, ..c(p.accent) }, width: 1.0, radius: 6.0.into() },
+        text_color: Some(c(p.muted)),
+        ..Default::default()
+    }
+}
+
+/// A list row currently lifted in a drag-and-drop operation.
+pub fn dragging_row(_: &Theme) -> container::Style {
+    let p = colours();
+    container::Style {
+        background: Some(Background::Color(Color { a: 0.25, ..c(p.surface) })),
+        text_color: Some(c(p.muted)),
+        ..Default::default()
+    }
+}
