@@ -252,6 +252,10 @@ impl Worker {
                     if self.cancelled() {
                         break;
                     }
+                    if is_same_or_descendant(&src, &dest) {
+                        self.errors.push(format!("\u{201c}{}\u{201d} can't be copied into itself.", name_of(&src)));
+                        continue;
+                    }
                     // Into the folder it's already in: a "(copy)".
                     let target = if src.parent() == Some(dest.as_path()) {
                         free_copy_name(&dest, &name_of(&src), src.is_dir())
@@ -274,7 +278,7 @@ impl Worker {
                     if src.parent() == Some(dest.as_path()) {
                         continue;
                     }
-                    if dest.starts_with(&src) {
+                    if is_same_or_descendant(&src, &dest) {
                         self.errors.push(format!("\u{201c}{}\u{201d} can't be moved into itself.", name_of(&src)));
                         continue;
                     }
@@ -435,16 +439,26 @@ impl Worker {
     fn place(&mut self, src: &Path, target: &Path, moving: bool) -> Option<PathBuf> {
         let mut target = target.to_path_buf();
         let mut merge = false;
-        if target.symlink_metadata().is_ok() {
+        while target.symlink_metadata().is_ok() {
             match self.ask(src, &target) {
                 Answer::Skip | Answer::Cancel => return None,
-                Answer::Rename(name) => target.set_file_name(name),
-                Answer::Merge => merge = true,
+                Answer::Rename(name) => match valid_entry_name(&name) {
+                    Ok(valid) => target.set_file_name(valid),
+                    Err(e) => {
+                        self.errors.push(e);
+                        return None;
+                    }
+                },
+                Answer::Merge => {
+                    merge = true;
+                    break;
+                }
                 Answer::Replace => {
                     if let Err(e) = trash::trash(&target).map(|_| ()).or_else(|_| trash::delete(&target)) {
                         self.errors.push(e);
                         return None;
                     }
+                    break;
                 }
             }
         }
@@ -452,82 +466,117 @@ impl Worker {
             if std::fs::rename(src, &target).is_ok() {
                 return Some(target);
             }
-            // Another disk: copy, then remove the original.
-            if self.copy_tree(src, &target) && !self.cancelled() {
-                if let Err(e) = trash::delete(src) {
-                    self.errors.push(e);
-                }
-                return Some(target);
-            }
-            return None;
+            // Another disk: copy each item and only remove sources that moved cleanly.
+            let out = self.copy_tree(src, &target, true);
+            return (out.complete() && !self.cancelled()).then_some(target);
         }
-        let ok = self.copy_tree(src, &target);
-        if ok && moving && !self.cancelled() {
-            let _ = trash::delete(src);
-        }
-        ok.then_some(target)
+        let out = self.copy_tree(src, &target, moving);
+        (!merge && out.complete() && !self.cancelled()).then_some(target)
     }
 
-    fn copy_tree(&mut self, src: &Path, dst: &Path) -> bool {
+    fn copy_tree(&mut self, src: &Path, dst: &Path, moving: bool) -> CopyOutcome {
         if self.cancelled() {
-            return false;
+            return CopyOutcome::failed();
         }
         let meta = match std::fs::symlink_metadata(src) {
             Ok(m) => m,
             Err(e) => {
                 self.errors.push(format!("{}: {e}", src.display()));
-                return false;
+                return CopyOutcome::failed();
             }
         };
         if meta.file_type().is_symlink() {
             let to = std::fs::read_link(src).ok();
-            return match to.map(|to| std::os::unix::fs::symlink(to, dst)) {
+            let copied = match to.map(|to| std::os::unix::fs::symlink(to, dst)) {
                 Some(Ok(())) => true,
                 _ => {
                     self.errors.push(format!("Couldn't copy the link {}.", src.display()));
                     false
                 }
             };
+            if copied && moving {
+                if let Err(e) = std::fs::remove_file(src) {
+                    self.errors.push(format!("Couldn't remove \u{201c}{}\u{201d}: {e}", name_of(src)));
+                    return CopyOutcome::failed();
+                }
+            }
+            return CopyOutcome { ok: copied, skipped: false };
         }
         if meta.is_dir() {
             if let Err(e) = std::fs::create_dir(dst) {
                 if e.kind() != std::io::ErrorKind::AlreadyExists {
                     self.errors.push(format!("Couldn't make {}: {e}", dst.display()));
-                    return false;
+                    return CopyOutcome::failed();
                 }
             }
-            let _ = std::fs::set_permissions(dst, meta.permissions());
             self.done += 1;
             let children: Vec<PathBuf> = std::fs::read_dir(src).map(|r| r.flatten().map(|e| e.path()).collect()).unwrap_or_default();
             let mut ok = true;
-            for child in children {
-                let target = dst.join(name_of(&child));
-                if target.symlink_metadata().is_ok() && !child.is_dir() {
+            let mut skipped = false;
+            'children: for child in children {
+                let mut target = dst.join(name_of(&child));
+                let child_is_dir = child.symlink_metadata().map(|m| m.is_dir()).unwrap_or(false);
+                while target.symlink_metadata().is_ok() && !child_is_dir {
                     // Merging folders: a file already there is a conflict too.
                     match self.ask(&child, &target) {
-                        Answer::Skip => continue,
-                        Answer::Cancel => return false,
-                        Answer::Rename(name) => {
-                            ok &= self.copy_tree(&child, &dst.join(name));
-                            continue;
+                        Answer::Skip => {
+                            skipped = true;
+                            continue 'children;
                         }
+                        Answer::Cancel => return CopyOutcome { ok: false, skipped },
+                        Answer::Rename(name) => match valid_entry_name(&name) {
+                            Ok(valid) => target = dst.join(valid),
+                            Err(e) => {
+                                self.errors.push(e);
+                                ok = false;
+                                continue 'children;
+                            }
+                        },
                         _ => {
-                            let _ = trash::delete(&target);
+                            if let Err(e) = trash::delete(&target) {
+                                self.errors.push(e);
+                                ok = false;
+                                continue 'children;
+                            }
+                            break;
                         }
                     }
                 }
-                ok &= self.copy_tree(&child, &target);
+                let sub = self.copy_tree(&child, &target, moving);
+                ok &= sub.ok;
+                skipped |= sub.skipped;
             }
-            return ok;
+            // Apply directory permissions after copying children so read-only
+            // (0o555) source directories can still be populated.
+            let _ = std::fs::set_permissions(dst, meta.permissions());
+            if moving && ok && !skipped && !self.cancelled() {
+                if let Err(e) = std::fs::remove_dir(src) {
+                    self.errors.push(format!("Couldn't remove \u{201c}{}\u{201d}: {e}", name_of(src)));
+                    ok = false;
+                }
+            }
+            return CopyOutcome { ok, skipped };
+        }
+        if !meta.file_type().is_file() {
+            self.errors.push(format!("Couldn't copy \u{201c}{}\u{201d}: only files, folders and links can be copied.", name_of(src)));
+            return CopyOutcome::failed();
         }
         match self.copy_file(src, dst, &meta) {
-            Ok(()) => true,
+            Ok(()) => {
+                if moving {
+                    if let Err(e) = std::fs::remove_file(src) {
+                        self.errors.push(format!("Couldn't remove \u{201c}{}\u{201d}: {e}", name_of(src)));
+                        return CopyOutcome::failed();
+                    }
+                }
+                CopyOutcome { ok: true, skipped: false }
+            }
             Err(e) => {
                 let _ = std::fs::remove_file(dst);
                 if !self.cancelled() {
                     self.errors.push(format!("Couldn't copy \u{201c}{}\u{201d}: {e}", name_of(src)));
                 }
-                false
+                CopyOutcome::failed()
             }
         }
     }
@@ -569,6 +618,39 @@ impl Worker {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct CopyOutcome {
+    ok: bool,
+    skipped: bool,
+}
+
+impl CopyOutcome {
+    fn failed() -> Self {
+        Self { ok: false, skipped: false }
+    }
+
+    fn complete(self) -> bool {
+        self.ok && !self.skipped
+    }
+}
+
+fn is_same_or_descendant(src: &Path, dest: &Path) -> bool {
+    let s = std::fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+    let d = std::fs::canonicalize(dest).unwrap_or_else(|_| dest.to_path_buf());
+    d.starts_with(&s)
+}
+
+fn valid_entry_name(name: &str) -> Result<&str, String> {
+    let name = name.trim();
+    if name.is_empty() || name == "." || name == ".." {
+        return Err("A name can't be empty.".into());
+    }
+    if name.contains('/') || name.contains('\0') {
+        return Err("A name can't contain \u{201c}/\u{201d}.".into());
+    }
+    Ok(name)
+}
+
 /// Move one item, across disks if need be (used by undo).
 fn move_one(from: &Path, to: &Path) -> Result<(), String> {
     if std::fs::rename(from, to).is_ok() {
@@ -576,8 +658,8 @@ fn move_one(from: &Path, to: &Path) -> Result<(), String> {
     }
     let (tx, _rx) = iced::futures::channel::mpsc::unbounded();
     let mut w = Worker { id: 0, tx, cancel: Arc::new(AtomicBool::new(false)), errors: Vec::new(), done: 0, total: 0, apply_all: None, last_report: std::time::Instant::now() };
-    if w.copy_tree(from, to) {
-        trash::delete(from)
+    if w.copy_tree(from, to, true).complete() {
+        Ok(())
     } else {
         Err(w.errors.join(" "))
     }
@@ -605,26 +687,24 @@ pub fn link(sources: &[PathBuf], dest: &Path) -> (Option<Record>, Vec<String>) {
 
 /// Rename in place, at once (no thread: it's one quick call).
 pub fn rename(from: &Path, new_name: &str) -> Result<Record, String> {
-    let new_name = new_name.trim();
-    if new_name.is_empty() || new_name == "." || new_name == ".." {
-        return Err("A name can't be empty.".into());
-    }
-    if new_name.contains('/') {
-        return Err("A name can't contain \u{201c}/\u{201d}.".into());
-    }
+    let new_name = valid_entry_name(new_name)?;
     let to = from.with_file_name(new_name);
     if to == from {
         return Err(String::new());
     }
-    if to.symlink_metadata().is_ok() && !same_ignoring_case(from, &to) {
+    if to.symlink_metadata().is_ok() && !same_file(from, &to) {
         return Err(format!("The name \u{201c}{new_name}\u{201d} is already taken in this folder."));
     }
     std::fs::rename(from, &to).map_err(|e| format!("Couldn't rename \u{201c}{}\u{201d}: {e}", name_of(from)))?;
     Ok(Record::Moved(vec![(from.to_path_buf(), to)]))
 }
 
-fn same_ignoring_case(a: &Path, b: &Path) -> bool {
-    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+        _ => false,
+    }
 }
 
 /// Make "untitled folder", "untitled folder 2"… in `dir`.
@@ -656,17 +736,126 @@ mod tests {
         assert_eq!(copy_name(".bashrc", false, 1), ".bashrc (copy)");
     }
 
-    fn drain(rx: &mut iced::futures::channel::mpsc::UnboundedReceiver<Event>) -> (Option<Record>, Vec<String>) {
+    fn drain_with<F>(
+        rx: &mut iced::futures::channel::mpsc::UnboundedReceiver<Event>,
+        mut on_ask: F,
+    ) -> (Option<Record>, Vec<String>)
+    where
+        F: FnMut(&Conflict) -> (Answer, bool),
+    {
         loop {
             match rx.try_recv() {
                 Ok(Event::Finished { record, errors, .. }) => return (record, errors),
-                Ok(Event::Ask { reply, .. }) => {
-                    reply.0.send((Answer::Skip, false)).unwrap();
+                Ok(Event::Ask { conflict, reply, .. }) => {
+                    reply.0.send(on_ask(&conflict)).unwrap();
                 }
                 Ok(_) => {}
                 _ => std::thread::sleep(std::time::Duration::from_millis(5)),
             }
         }
+    }
+
+    fn drain(rx: &mut iced::futures::channel::mpsc::UnboundedReceiver<Event>) -> (Option<Record>, Vec<String>) {
+        drain_with(rx, |_| (Answer::Skip, false))
+    }
+
+    #[test]
+    fn move_merge_skip_preserves_skipped_source_files() {
+        let _turn = crate::trash::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = std::env::temp_dir().join(format!("strider-ops-merge-skip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("from/pack")).unwrap();
+        std::fs::create_dir_all(d.join("to/pack")).unwrap();
+        std::fs::write(d.join("from/pack/unique.txt"), "from-src").unwrap();
+        std::fs::write(d.join("from/pack/conflict.txt"), "src-version").unwrap();
+        std::fs::write(d.join("to/pack/conflict.txt"), "dst-version").unwrap();
+
+        let (_r, mut rx) = start(10, Job::Move { sources: vec![d.join("from/pack")], dest: d.join("to") });
+        let (rec, errs) = drain_with(&mut rx, |c| {
+            if c.both_folders {
+                (Answer::Merge, false)
+            } else {
+                (Answer::Skip, false)
+            }
+        });
+        assert!(errs.is_empty(), "{errs:?}");
+        assert!(rec.is_none(), "partial merge-move must not emit a wholesale undoable move");
+        // Unique file moved into destination and out of source.
+        assert_eq!(std::fs::read_to_string(d.join("to/pack/unique.txt")).unwrap(), "from-src");
+        assert!(!d.join("from/pack/unique.txt").exists());
+        // Destination's conflicting file is untouched, AND source's skipped file is preserved.
+        assert_eq!(std::fs::read_to_string(d.join("to/pack/conflict.txt")).unwrap(), "dst-version");
+        assert_eq!(std::fs::read_to_string(d.join("from/pack/conflict.txt")).unwrap(), "src-version");
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn move_merge_replace_removes_empty_source_dir() {
+        let _turn = crate::trash::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = std::env::temp_dir().join(format!("strider-ops-merge-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("from/pack")).unwrap();
+        std::fs::create_dir_all(d.join("to/pack")).unwrap();
+        std::fs::write(d.join("from/pack/conflict.txt"), "src-version").unwrap();
+        std::fs::write(d.join("to/pack/conflict.txt"), "dst-version").unwrap();
+
+        let (_r, mut rx) = start(11, Job::Move { sources: vec![d.join("from/pack")], dest: d.join("to") });
+        let (_rec, errs) = drain_with(&mut rx, |c| {
+            if c.both_folders {
+                (Answer::Merge, false)
+            } else {
+                (Answer::Replace, false)
+            }
+        });
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(std::fs::read_to_string(d.join("to/pack/conflict.txt")).unwrap(), "src-version");
+        assert!(!d.join("from/pack").exists(), "empty merged source directory should be removed");
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn rename_refuses_to_overwrite_existing_case_variant() {
+        let d = std::env::temp_dir().join(format!("strider-ops-rename-case-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("foo.txt"), "lower").unwrap();
+        std::fs::write(d.join("Foo.txt"), "upper").unwrap();
+        if !same_file(&d.join("foo.txt"), &d.join("Foo.txt")) {
+            let err = rename(&d.join("foo.txt"), "Foo.txt").unwrap_err();
+            assert!(err.contains("already taken"), "{err}");
+            assert_eq!(std::fs::read_to_string(d.join("foo.txt")).unwrap(), "lower");
+            assert_eq!(std::fs::read_to_string(d.join("Foo.txt")).unwrap(), "upper");
+        }
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn copy_refuses_copying_folder_into_itself_and_handles_readonly_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+        let _turn = crate::trash::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = std::env::temp_dir().join(format!("strider-ops-self-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("tree/sub")).unwrap();
+        std::fs::write(d.join("tree/sub/a.txt"), "ok").unwrap();
+        std::fs::create_dir_all(d.join("out")).unwrap();
+
+        // Copying a folder into its own descendant must be rejected, not recurse infinitely.
+        let (_r, mut rx) = start(12, Job::Copy { sources: vec![d.join("tree")], dest: d.join("tree/sub") });
+        let (rec, errs) = drain(&mut rx);
+        assert!(rec.is_none());
+        assert!(errs.iter().any(|e| e.contains("into itself")), "{errs:?}");
+
+        // Copying a read-only (0o555) directory must populate children before applying 0o555.
+        std::fs::set_permissions(d.join("tree/sub"), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let (_r, mut rx) = start(13, Job::Copy { sources: vec![d.join("tree/sub")], dest: d.join("out") });
+        let (_rec, errs) = drain(&mut rx);
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(std::fs::read_to_string(d.join("out/sub/a.txt")).unwrap(), "ok");
+
+        // Restore write bits so cleanup succeeds.
+        let _ = std::fs::set_permissions(d.join("tree/sub"), std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(d.join("out/sub"), std::fs::Permissions::from_mode(0o755));
+        std::fs::remove_dir_all(d).ok();
     }
 
     #[test]

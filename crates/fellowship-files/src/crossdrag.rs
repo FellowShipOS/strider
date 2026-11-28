@@ -477,18 +477,17 @@ fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia
     pb.finish()
 }
 
-fn fill_rounded_rect(
-    pixmap: &mut Pixmap,
+#[derive(Clone, Copy)]
+struct RoundedRect {
     x: f32,
     y: f32,
     w: f32,
     h: f32,
     r: f32,
-    color: [u8; 3],
-    alpha: u8,
-    transform: Transform,
-) {
-    let Some(path) = rounded_rect_path(x, y, w, h, r) else { return };
+}
+
+fn fill_rounded_rect(pixmap: &mut Pixmap, rect: RoundedRect, color: [u8; 3], alpha: u8, transform: Transform) {
+    let Some(path) = rounded_rect_path(rect.x, rect.y, rect.w, rect.h, rect.r) else { return };
     let mut paint = Paint::default();
     paint.set_color(Color::from_rgba8(color[0], color[1], color[2], alpha));
     paint.anti_alias = true;
@@ -497,17 +496,13 @@ fn fill_rounded_rect(
 
 fn stroke_rounded_rect(
     pixmap: &mut Pixmap,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    r: f32,
+    rect: RoundedRect,
     color: [u8; 3],
     alpha: u8,
     width: f32,
     transform: Transform,
 ) {
-    let Some(path) = rounded_rect_path(x, y, w, h, r) else { return };
+    let Some(path) = rounded_rect_path(rect.x, rect.y, rect.w, rect.h, rect.r) else { return };
     let mut paint = Paint::default();
     paint.set_color(Color::from_rgba8(color[0], color[1], color[2], alpha));
     paint.anti_alias = true;
@@ -516,16 +511,18 @@ fn stroke_rounded_rect(
 }
 
 /// Soft layered drop shadow under a rounded rectangle.
-fn draw_soft_shadow(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, s: f32, transform: Transform) {
+fn draw_soft_shadow(pixmap: &mut Pixmap, rect: RoundedRect, s: f32, transform: Transform) {
     for (spread, dy, alpha) in [(6.0, 4.0, 14u8), (4.0, 3.0, 22u8), (2.2, 1.8, 30u8), (0.8, 1.0, 34u8)] {
         let sp = spread * s;
         fill_rounded_rect(
             pixmap,
-            x - sp,
-            y - sp * 0.6 + dy * s,
-            w + sp * 2.0,
-            h + sp * 1.6,
-            r + sp * 0.7,
+            RoundedRect {
+                x: rect.x - sp,
+                y: rect.y - sp * 0.6 + dy * s,
+                w: rect.w + sp * 2.0,
+                h: rect.h + sp * 1.6,
+                r: rect.r + sp * 0.7,
+            },
             [0, 0, 0],
             alpha,
             transform,
@@ -554,6 +551,7 @@ fn rgba_to_pixmap(width: u32, height: u32, rgba: &[u8]) -> Option<Pixmap> {
     }
     let mut pm = Pixmap::new(width, height)?;
     let dst = pm.data_mut();
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     for (src, out) in rgba.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
         let a = src[3] as u32;
         out[0] = ((src[0] as u32 * a + 127) / 255) as u8;
@@ -610,7 +608,13 @@ fn render_fallback_file_pixmap(size_px: u32) -> Option<Pixmap> {
     }
     for (row, frac) in [(0, 0.62f32), (1, 0.72), (2, 0.48)] {
         let ly = y + (24.0 + row as f32 * 8.0) * s;
-        fill_rounded_rect(&mut pm, x + 8.0 * s, ly, (w - 16.0 * s) * frac, 3.0 * s, 1.5 * s, [145, 155, 150], 190, Transform::identity());
+        fill_rounded_rect(
+            &mut pm,
+            RoundedRect { x: x + 8.0 * s, y: ly, w: (w - 16.0 * s) * frac, h: 3.0 * s, r: 1.5 * s },
+            [145, 155, 150],
+            190,
+            Transform::identity(),
+        );
     }
     Some(pm)
 }
@@ -756,12 +760,13 @@ fn drag_preview(
         let card_s = icon_box * 0.92;
         let rx = cx - card_s * 0.5;
         let ry = icon_cy - card_s * 0.5;
+        let card_rect = RoundedRect { x: rx, y: ry, w: card_s, h: card_s, r: 10.0 * s };
         let angles: &[f32] = if count >= 3 { &[-7.5, 6.5] } else { &[6.5] };
         for &deg in angles {
             let rot = Transform::from_rotate_at(deg, cx, icon_cy);
-            draw_soft_shadow(&mut pm, rx, ry, card_s, card_s, 10.0 * s, s, rot);
-            fill_rounded_rect(&mut pm, rx, ry, card_s, card_s, 10.0 * s, fill, 170, rot);
-            stroke_rounded_rect(&mut pm, rx, ry, card_s, card_s, 10.0 * s, border_col, 165, 1.0 * s, rot);
+            draw_soft_shadow(&mut pm, card_rect, s, rot);
+            fill_rounded_rect(&mut pm, card_rect, fill, 170, rot);
+            stroke_rounded_rect(&mut pm, card_rect, border_col, 165, 1.0 * s, rot);
         }
     }
 
@@ -778,17 +783,25 @@ fn drag_preview(
         let dy = icon_cy - dh * 0.5;
         if is_thumb {
             let r = 8.0 * s;
-            draw_soft_shadow(&mut pm, dx, dy, dw, dh, r, s, Transform::identity());
+            let thumb_rect = RoundedRect { x: dx, y: dy, w: dw, h: dh, r };
+            draw_soft_shadow(&mut pm, thumb_rect, s, Transform::identity());
             let mut mask = Mask::new(bw, bh);
             if let (Some(m), Some(clip)) = (mask.as_mut(), rounded_rect_path(dx, dy, dw, dh, r)) {
                 m.fill_path(&clip, FillRule::Winding, true, Transform::identity());
             }
             let paint = PixmapPaint { opacity: 0.90, quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
             pm.draw_pixmap(0, 0, src.as_ref(), &paint, Transform::from_scale(k, k).post_translate(dx, dy), mask.as_ref());
-            stroke_rounded_rect(&mut pm, dx, dy, dw, dh, r, [255, 255, 255], 70, 1.0 * s, Transform::identity());
+            stroke_rounded_rect(&mut pm, thumb_rect, [255, 255, 255], 70, 1.0 * s, Transform::identity());
         } else {
             // Subtle ambient shadow directly beneath the icon silhouette.
-            draw_soft_shadow(&mut pm, dx + 4.0 * s, dy + 6.0 * s, (dw - 8.0 * s).max(12.0 * s), (dh - 10.0 * s).max(12.0 * s), 10.0 * s, s, Transform::identity());
+            let shadow_rect = RoundedRect {
+                x: dx + 4.0 * s,
+                y: dy + 6.0 * s,
+                w: (dw - 8.0 * s).max(12.0 * s),
+                h: (dh - 10.0 * s).max(12.0 * s),
+                r: 10.0 * s,
+            };
+            draw_soft_shadow(&mut pm, shadow_rect, s, Transform::identity());
             let paint = PixmapPaint { opacity: 0.88, quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
             pm.draw_pixmap(0, 0, src.as_ref(), &paint, Transform::from_scale(k, k).post_translate(dx, dy), None);
         }
@@ -800,9 +813,10 @@ fn drag_preview(
         let bw_pill = (b_text_w + 13.0 * s).max(21.0 * s);
         let bx = (icon_x + icon_box - bw_pill * 0.45).min(bw as f32 - bw_pill - 3.0 * s);
         let by = (icon_y - 4.0 * s).max(2.0 * s);
-        draw_soft_shadow(&mut pm, bx, by, bw_pill, bh_pill, bh_pill * 0.5, s * 0.7, Transform::identity());
-        fill_rounded_rect(&mut pm, bx, by, bw_pill, bh_pill, bh_pill * 0.5, accent, 250, Transform::identity());
-        stroke_rounded_rect(&mut pm, bx, by, bw_pill, bh_pill, bh_pill * 0.5, fill, 220, 1.2 * s, Transform::identity());
+        let badge_rect = RoundedRect { x: bx, y: by, w: bw_pill, h: bh_pill, r: bh_pill * 0.5 };
+        draw_soft_shadow(&mut pm, badge_rect, s * 0.7, Transform::identity());
+        fill_rounded_rect(&mut pm, badge_rect, accent, 250, Transform::identity());
+        stroke_rounded_rect(&mut pm, badge_rect, fill, 220, 1.2 * s, Transform::identity());
         let tx = bx + (bw_pill - b_text_w) * 0.5;
         let ty = by + (bh_pill - 11.5 * s * 1.25) * 0.5;
         with_text_engine(|eng| draw_text_buf(eng, bbuf, &mut pm, tx, ty, on_accent));
@@ -812,15 +826,17 @@ fn drag_preview(
     let pill_x = cx - pill_w * 0.5;
     let pill_y = icon_y + icon_box + label_gap;
     let pill_r = 8.0 * s;
-    draw_soft_shadow(&mut pm, pill_x, pill_y, pill_w, pill_h, pill_r, s * 0.8, Transform::identity());
-    fill_rounded_rect(&mut pm, pill_x, pill_y, pill_w, pill_h, pill_r, fill, 224, Transform::identity());
-    stroke_rounded_rect(&mut pm, pill_x, pill_y, pill_w, pill_h, pill_r, border_col, 195, 1.0 * s, Transform::identity());
+    let pill_rect = RoundedRect { x: pill_x, y: pill_y, w: pill_w, h: pill_h, r: pill_r };
+    draw_soft_shadow(&mut pm, pill_rect, s * 0.8, Transform::identity());
+    fill_rounded_rect(&mut pm, pill_rect, fill, 224, Transform::identity());
+    stroke_rounded_rect(&mut pm, pill_rect, border_col, 195, 1.0 * s, Transform::identity());
     let tx = cx - label_w.min(pill_w - 14.0 * s) * 0.5;
     let ty = pill_y + (pill_h - 12.5 * s * 1.25) * 0.5;
     with_text_engine(|eng| draw_text_buf(eng, &label_buf, &mut pm, tx, ty, text_col));
 
     // Convert premultiplied RGBA -> little-endian premultiplied BGRA for wl_shm::Format::Argb8888.
     let mut pixels = pm.take();
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     for px in pixels.chunks_exact_mut(4) {
         px.swap(0, 2);
     }
@@ -954,10 +970,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                     state.press = None;
                 }
             }
-            wl_pointer::Event::Leave { .. } => {
-                if state.touch_id.is_none() {
-                    state.press = None;
-                }
+            wl_pointer::Event::Leave { .. } if state.touch_id.is_none() => {
+                state.press = None;
             }
             _ => {}
         }
