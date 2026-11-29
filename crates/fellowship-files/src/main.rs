@@ -287,8 +287,8 @@ impl Files {
             notice: None,
             typeahead: (String::new(), Instant::now()),
             modifiers: Modifiers::default(),
-            width: 1100.0,
-            height: 720.0,
+            width: window_size().width,
+            height: window_size().height,
             scroll_y: 0.0,
             generation: Arc::new(AtomicU64::new(0)),
             shown_at: Instant::now(),
@@ -1254,10 +1254,17 @@ fn open_with_default(path: &Path) {
     tracing::warn!("neither gio nor xdg-open could open {}", path.display());
 }
 
+/// The size a new window opens at: wider with larger text, so the list's
+/// Size, Type and Date columns leave the names room (Text and fonts).
+fn window_size() -> Size {
+    let scale = fellowship_theme::fonts::scale().max(1.0);
+    Size::new((1100.0 * scale).min(1600.0), (720.0 * scale).min(1000.0))
+}
+
 fn main() -> iced::Result {
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).init();
     let mut window = iced::window::Settings {
-        size: Size::new(1100.0, 720.0),
+        size: window_size(),
         min_size: Some(Size::new(560.0, 360.0)),
         // Asked for, so dragging between programs can stop first.
         exit_on_close_request: false,
@@ -1267,7 +1274,7 @@ fn main() -> iced::Result {
     iced::application(Files::boot, Files::update, view::view)
         .title(Files::title)
         .theme(Files::theme)
-        .default_font(iced::Font::with_name(fellowship_theme::fonts::DESKTOP))
+        .default_font(iced::Font::with_name(fellowship_theme::fonts::interface()))
         .subscription(Files::subscription)
         .window(window)
         .run()
