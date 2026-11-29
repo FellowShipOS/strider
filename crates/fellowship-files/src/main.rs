@@ -1023,9 +1023,14 @@ impl Files {
                 // Follow the theme and the mode (dark, light, or the day
                 // turning), and changes on disk.
                 let chosen = fellowship_theme::chosen_id();
-                if chosen != self.theme_id || fellowship_theme::mode::now() != fellowship_theme::mode() {
+                if chosen != self.theme_id || fellowship_theme::mode::now() != fellowship_theme::mode() || fellowship_theme::choices_changed() {
                     self.theme_id = chosen;
+                    let icons_before = fellowship_theme::icons::chain();
                     fellowship_theme::reload();
+                    // A new icon set (Settings → Icons) is read in again.
+                    if fellowship_theme::icons::chain() != icons_before {
+                        self.icons = icons::FileIcons::load();
+                    }
                 }
                 if self.notice.as_ref().is_some_and(|(_, at)| at.elapsed().as_secs() >= 5) {
                     self.notice = None;
