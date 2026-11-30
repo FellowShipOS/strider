@@ -1,5 +1,12 @@
 # Strider (Fellowship Files) — design
 
+**Current implementation (reviewed November 29, 2026):** Strider is the shipped
+file manager, replacing Nemo. Its original milestones below are a dated design
+and test record. The 0.10.0 changes add expanded Create New/item/view/sort menus,
+snapshot-checked safe Undo, and rubber-band selection with modifiers and edge
+auto-scroll. See [CHANGELOG.md](../CHANGELOG.md) and `crates/fellowship-files/`
+for the current behaviour; old “not built” notes apply to their stated milestone.
+
 **Strider** (named by Chris, 2026-11-18; described as "File Manager") is a
 file manager of FellowshipOS's own, with the feel and above all the
 **behaviour of old (GNOME 2) Nautilus**. Decided by Chris on 2026-11-18.

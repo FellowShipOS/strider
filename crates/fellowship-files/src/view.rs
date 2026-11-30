@@ -113,7 +113,7 @@ fn entry_icon<'a>(s: &Files, e: &Entry, size: f32) -> Element<'a, Message> {
     if e.is_dir {
         s.icons.folder(size)
     } else {
-        s.icons.view(&s.mime.icon_names(&e.mime), size)
+        s.icons.view_mime(&s.mime.icon_names(&e.mime), size)
     }
 }
 
