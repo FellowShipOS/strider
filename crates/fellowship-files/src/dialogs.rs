@@ -207,7 +207,7 @@ fn describe(s: &Files, path: &std::path::Path) -> Element<'static, Message> {
         None => "—".into(),
     };
     let when = folder::date_text(meta.and_then(|m| m.modified().ok()));
-    let icon = if path.is_dir() { s.icons.folder(40.0) } else { s.icons.view(&s.mime.icon_names(&s.mime.guess(&path.to_string_lossy(), false)), 40.0) };
+    let icon = if path.is_dir() { s.icons.folder(40.0) } else { s.icons.view_mime(&s.mime.icon_names(&s.mime.guess(&path.to_string_lossy(), false)), 40.0) };
     row![icon, column![text(path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).size(px(14.0)), text(format!("{size} \u{b7} modified {when}")).size(px(12.0)).style(style::muted)].spacing(2)]
         .spacing(12)
         .align_y(Alignment::Center)
@@ -256,7 +256,7 @@ pub fn properties(s: &Files) -> Option<Element<'_, Message>> {
     } else {
         meta.as_ref().map(|m| format!("{} ({} bytes)", folder::size_text(m.len()), m.len())).unwrap_or_default()
     };
-    let icon = if is_dir { s.icons.folder(64.0) } else { s.icons.view(&s.mime.icon_names(&mime), 64.0) };
+    let icon = if is_dir { s.icons.folder(64.0) } else { s.icons.view_mime(&s.mime.icon_names(&mime), 64.0) };
     let name = p.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into());
     let tab = |label: &'static str, t: Tab| -> Element<'_, Message> {
         let words = if p.tab == t { text(label).size(px(13.0)) } else { text(label).size(px(13.0)).style(style::muted) };

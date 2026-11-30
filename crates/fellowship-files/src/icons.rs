@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use fellowship_apps::icons::{IconFiles, is_vector};
+use fellowship_apps::icons::{Context, IconFiles, is_vector};
 use iced::widget::{image, svg};
 use iced::{Element, Length};
 
@@ -69,22 +69,30 @@ impl FileIcons {
 
     /// Resolve the first matching icon file path from the icon theme (or absolute path).
     pub fn icon_path(&self, names: &[String]) -> Option<std::path::PathBuf> {
+        self.icon_path_in(names, None)
+    }
+
+    /// As [`icon_path`](Self::icon_path), in a context: a file's type asks
+    /// for `mimetypes`, so a type never shows the app of the same name.
+    fn icon_path_in(&self, names: &[String], context: Option<Context>) -> Option<std::path::PathBuf> {
         names.iter().find_map(|n| {
             if n.starts_with('/') {
                 Some(std::path::PathBuf::from(n)).filter(|p| p.is_file())
+            } else if let Some(c) = context {
+                self.files.path_in(n, c)
             } else {
                 self.files.path(n)
             }
         })
     }
 
-    fn handle(&self, names: &[String]) -> Option<Handle> {
-        let key = names.join("|");
+    fn handle(&self, names: &[String], context: Option<Context>) -> Option<Handle> {
+        let key = format!("{context:?}|{}", names.join("|"));
         if let Some(found) = self.cache.borrow().get(&key) {
             return found.clone();
         }
         // An app may name its icon by file rather than by theme name.
-        let found = self.icon_path(names).map(|path| {
+        let found = self.icon_path_in(names, context).map(|path| {
             if is_vector(&path) { Handle::Vector(svg::Handle::from_path(path)) } else { Handle::Picture(image::Handle::from_path(path)) }
         });
         self.cache.borrow_mut().insert(key, found.clone());
@@ -100,7 +108,17 @@ impl FileIcons {
 
     /// The first of the names that the icon themes have, at a size.
     pub fn view<'a, M: 'a>(&self, names: &[String], size: f32) -> Element<'a, M> {
-        match self.handle(names) {
+        self.view_in(names, None, size)
+    }
+
+    /// A file type's icon: the first of its names the themes have as a
+    /// file type (`x-office-document` the sheet, not the office app).
+    pub fn view_mime<'a, M: 'a>(&self, names: &[String], size: f32) -> Element<'a, M> {
+        self.view_in(names, Some(Context::MimeTypes), size)
+    }
+
+    fn view_in<'a, M: 'a>(&self, names: &[String], context: Option<Context>, size: f32) -> Element<'a, M> {
+        match self.handle(names, context) {
             Some(Handle::Vector(h)) => svg(h).width(size).height(size).into(),
             Some(Handle::Picture(h)) => image(h).width(size).height(size).into(),
             None => iced::widget::space().width(Length::Fixed(size)).height(Length::Fixed(size)).into(),
