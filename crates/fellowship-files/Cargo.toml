@@ -10,6 +10,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 fellowship-apps.workspace = true
 fellowship-theme.workspace = true
 natural-order.workspace = true
+freedesktop-trash.workspace = true
 cosmic-text = "0.15"
 resvg = "0.45"
 tiny-skia = "0.11"
