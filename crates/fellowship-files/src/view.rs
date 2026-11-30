@@ -22,8 +22,10 @@ pub fn cell_width(zoom: usize) -> f32 {
 
 /// Every item has a fixed height, so the view can draw only what's in sight
 /// and still know how tall the whole folder is.
-const GRID_PAD: f32 = 12.0;
-const GRID_GAP: f32 = 6.0;
+pub const GRID_PAD: f32 = 12.0;
+pub const GRID_GAP: f32 = 6.0;
+pub const BOTTOM_PAD: f32 = 32.0;
+const LIST_GUTTER: f32 = 12.0;
 const NAME_LINE: f32 = 17.0;
 const CAPTION_LINE: f32 = 15.0;
 
@@ -454,7 +456,7 @@ fn icon_view(s: &Files) -> Element<'_, Message> {
         }
         grid = grid.push(container(line).height(step));
     }
-    grid = grid.push(space().height(rows.saturating_sub(range.end) as f32 * step));
+    grid = grid.push(space().height(rows.saturating_sub(range.end) as f32 * step + BOTTOM_PAD));
     grid.padding([GRID_PAD, GRID_PAD]).into()
 }
 
@@ -512,7 +514,7 @@ fn list_view(s: &Files) -> Element<'_, Message> {
         .align_y(Alignment::Center);
         let target = s.drop_target().as_deref() == Some(e.path.as_path());
         let lifted = s.dragging_paths.contains(&e.path);
-        let boxed = container(line).id(Spot::Item(i).id()).padding([0, 16]).height(h).align_y(Alignment::Center).width(Length::Fill).style(move |t: &iced::Theme| {
+        let boxed = container(line).id(Spot::Item(i).id()).padding([0, 4]).height(h).align_y(Alignment::Center).width(Length::Fill).style(move |t: &iced::Theme| {
             if target {
                 style::drop_target(t)
             } else if lifted {
@@ -530,7 +532,9 @@ fn list_view(s: &Files) -> Element<'_, Message> {
                 .on_exit(Message::Dnd(Dnd::Left(i))),
         );
     }
-    rows.push(space().height(s.visible.len().saturating_sub(range.end) as f32 * h)).into()
+    rows.push(space().height(s.visible.len().saturating_sub(range.end) as f32 * h + BOTTOM_PAD))
+        .padding(iced::Padding { top: 0.0, right: LIST_GUTTER, bottom: 0.0, left: LIST_GUTTER })
+        .into()
 }
 
 fn content(s: &Files) -> Element<'_, Message> {
@@ -579,7 +583,16 @@ fn content(s: &Files) -> Element<'_, Message> {
     if s.folder.view == ViewKind::List && !s.visible.is_empty() {
         area = area.push(list_header(s));
     }
-    area = area.push(mouse_area(scroller).on_press(Message::ClearSelection).on_right_press(Message::Act(Action::Context(None))));
+    let rect = s.marquee.as_ref().and_then(|m| {
+        let layout = s.marquee_layout(m.viewport);
+        m.viewport_rect(s.scroll_y, layout.content_height())
+    });
+    area = area.push(crate::marquee::MarqueeArea::new(
+        scroller,
+        rect,
+        Message::MarqueeStart,
+        Message::Act(Action::Context(None)),
+    ));
     container(area).width(Length::Fill).height(Length::Fill).style(style::view_area).into()
 }
 
