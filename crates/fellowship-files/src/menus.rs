@@ -193,7 +193,7 @@ pub const TITLES: [(MenuId, &str); 6] = [
 
 /// A title's width in the menu bar, so a dropdown can sit under it.
 pub fn title_width(label: &str) -> f32 {
-    label.len() as f32 * 8.0 + 24.0
+    label.len() as f32 * 8.0 * fellowship_theme::fonts::scale() + 24.0
 }
 
 const M4: &str = "This comes with milestone 4.";

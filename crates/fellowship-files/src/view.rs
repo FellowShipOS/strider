@@ -1,6 +1,7 @@
 //! Drawing the browser window, top to bottom as old Nautilus laid it out:
 //! menu bar, toolbar, location bar, side pane and view, status bar.
 
+use fellowship_theme::fonts::px;
 use std::path::{Path, PathBuf};
 
 use iced::widget::{button, column, container, mouse_area, row, scrollable, space, stack, text, text_input};
@@ -118,7 +119,7 @@ fn menu_bar(s: &Files) -> Element<'_, Message> {
     let mut bar = row![].spacing(0).align_y(Alignment::Center);
     for (id, label) in menus::TITLES {
         let open = s.menu == Some(id);
-        let title = button(text(label).size(14))
+        let title = button(text(label).size(px(14.0)))
             .padding([5, 12])
             .width(menus::title_width(label))
             .style(style::bar_button(open))
@@ -131,7 +132,7 @@ fn menu_bar(s: &Files) -> Element<'_, Message> {
 fn tool<'a>(icon: &str, label: &'a str, on_press: Option<Message>, looks_enabled: bool) -> Element<'a, Message> {
     let p = style::colours();
     let colour = if looks_enabled { icons::toolbar_gold() } else { p.muted };
-    let body = column![icons::line(icon, 22.0, colour), text(label).size(12)].spacing(3).align_x(Alignment::Center);
+    let body = column![icons::line(icon, 22.0, colour), text(label).size(px(12.0))].spacing(3).align_x(Alignment::Center);
     button(body)
         .padding([5, 10])
         .style(style::bar_button(false))
@@ -198,15 +199,15 @@ fn search_bar<'a>(s: &'a Files, q: &'a crate::search::Search) -> Element<'a, Mes
         .on_input(|v| Message::Find(Find::Edit(v)))
         .on_submit(Message::Find(Find::Run))
         .style(style::location_input)
-        .size(14)
+        .size(px(14.0))
         .padding([5, 8])
         .width(Length::Fill);
-    let mut bar = row![text("Search:").size(14), field].spacing(8).align_y(Alignment::Center);
-    bar = bar.push(text(format!("in {}", folder_name(&q.root))).size(13).style(style::muted));
+    let mut bar = row![text("Search:").size(px(14.0)), field].spacing(8).align_y(Alignment::Center);
+    bar = bar.push(text(format!("in {}", folder_name(&q.root))).size(px(13.0)).style(style::muted));
     if let Some(status) = s.search_status() {
-        bar = bar.push(text(status).size(13).style(style::muted));
+        bar = bar.push(text(status).size(px(13.0)).style(style::muted));
     }
-    bar = bar.push(button(text("Done").size(13)).padding([4, 12]).style(style::crumb(false)).on_press(Message::Find(Find::Close)));
+    bar = bar.push(button(text("Done").size(px(13.0))).padding([4, 12]).style(style::crumb(false)).on_press(Message::Find(Find::Close)));
     container(bar).padding([6, 10]).width(Length::Fill).style(style::chrome).into()
 }
 
@@ -227,7 +228,7 @@ fn location_bar(s: &Files) -> Element<'_, Message> {
             .on_input(Message::LocationEdit)
             .on_submit(Message::LocationSubmit)
             .style(style::location_input)
-            .size(14)
+            .size(px(14.0))
             .padding([5, 8])
             .width(Length::Fill)
             .into(),
@@ -236,7 +237,7 @@ fn location_bar(s: &Files) -> Element<'_, Message> {
             let skip = chain.len().saturating_sub(6);
             let mut bar = row![].spacing(4).align_y(Alignment::Center);
             if skip > 0 {
-                bar = bar.push(button(text("…").size(14)).padding([4, 8]).style(style::crumb(false)).on_press(Message::Go(chain[skip - 1].clone())));
+                bar = bar.push(button(text("…").size(px(14.0))).padding([4, 8]).style(style::crumb(false)).on_press(Message::Go(chain[skip - 1].clone())));
             }
             for (k, dir) in chain.iter().enumerate().skip(skip) {
                 let current = k == chain.len() - 1;
@@ -244,7 +245,7 @@ fn location_bar(s: &Files) -> Element<'_, Message> {
                 if k == 0 {
                     label = label.push(s.icons.folder(16.0));
                 }
-                label = label.push(text(folder_name(dir)).size(14));
+                label = label.push(text(folder_name(dir)).size(px(14.0)));
                 bar = bar.push(button(label).padding([4, 10]).style(style::crumb(current)).on_press(Message::Go(dir.clone())));
             }
             scrollable(bar).direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(0).scroller_width(0))).width(Length::Fill).into()
@@ -253,7 +254,7 @@ fn location_bar(s: &Files) -> Element<'_, Message> {
     let f = &s.folder;
     let zoom = row![
         button(icons::line("zoom-out", 18.0, icons::toolbar_gold())).padding(5).style(style::bar_button(false)).on_press_maybe((f.zoom > 0).then_some(Message::ZoomOut)),
-        button(text(format!("{}%", ZOOMS[f.zoom].0)).size(13)).padding([4, 6]).style(style::bar_button(false)).on_press(Message::ZoomNormal),
+        button(text(format!("{}%", ZOOMS[f.zoom].0)).size(px(13.0))).padding([4, 6]).style(style::bar_button(false)).on_press(Message::ZoomNormal),
         button(icons::line("zoom-in", 18.0, icons::toolbar_gold())).padding(5).style(style::bar_button(false)).on_press_maybe((f.zoom + 1 < ZOOMS.len()).then_some(Message::ZoomIn)),
     ]
     .align_y(Alignment::Center);
@@ -273,7 +274,7 @@ fn side_pane<'a>(s: &'a Files) -> Element<'a, Message> {
             (_, Some(why)) => Message::Waiting(why),
             _ => Message::Waiting("Not available."),
         };
-        let label = if p.waiting.is_some() { text(p.label.clone()).size(14).style(style::muted) } else { text(p.label.clone()).size(14) };
+        let label = if p.waiting.is_some() { text(p.label.clone()).size(px(14.0)).style(style::muted) } else { text(p.label.clone()).size(px(14.0)) };
         let icon = if p.icon == "user-trash" || p.icon == "network-workgroup" || p.icon == "folder-remote" {
             s.icons.view(&[p.icon.to_string(), "folder-remote".into(), "folder".into()], 18.0)
         } else {
@@ -296,14 +297,14 @@ fn side_pane<'a>(s: &'a Files) -> Element<'a, Message> {
             _ => b.into(),
         }
     };
-    let mut list = column![text("Places").size(13).style(style::heading)].spacing(2);
+    let mut list = column![text("Places").size(px(13.0)).style(style::heading)].spacing(2);
     for p in &s.places.0 {
         list = list.push(item(p, false));
     }
     // Drives, as old Nautilus listed them under the places, with Eject.
     let device = |d: &'a crate::gvfs::Device| -> Element<'a, Message> {
         let selected = d.root.as_deref().is_some_and(|r| s.dir.starts_with(r));
-        let label = if d.mounted { text(d.name.clone()).size(14) } else { text(d.name.clone()).size(14).style(style::muted) };
+        let label = if d.mounted { text(d.name.clone()).size(px(14.0)) } else { text(d.name.clone()).size(px(14.0)).style(style::muted) };
         let open = button(row![s.icons.view(&d.icon, 18.0), label].spacing(10).align_y(Alignment::Center))
             .width(Length::Fill)
             .padding([5, 10])
@@ -323,8 +324,8 @@ fn side_pane<'a>(s: &'a Files) -> Element<'a, Message> {
             let verb = if d.network { "Disconnect" } else { "Eject" };
             line = line.push(
                 iced::widget::tooltip(
-                    button(text("\u{23cf}").size(14)).padding([3, 7]).style(style::bar_button(false)).on_press(Message::Net(Net::Eject(d.key.clone()))),
-                    container(text(format!("{verb} \u{201c}{}\u{201d}", d.name)).size(12)).padding([3, 8]).style(style::menu),
+                    button(text("\u{23cf}").size(px(14.0))).padding([3, 7]).style(style::bar_button(false)).on_press(Message::Net(Net::Eject(d.key.clone()))),
+                    container(text(format!("{verb} \u{201c}{}\u{201d}", d.name)).size(px(12.0))).padding([3, 8]).style(style::menu),
                     iced::widget::tooltip::Position::Bottom,
                 ),
             );
@@ -338,7 +339,7 @@ fn side_pane<'a>(s: &'a Files) -> Element<'a, Message> {
             list = list.push(item(p, true));
         }
     }
-    let section = |title: &'static str| container(text(title).size(13).style(style::heading)).padding(iced::Padding { top: 10.0, ..Default::default() });
+    let section = |title: &'static str| container(text(title).size(px(13.0)).style(style::heading)).padding(iced::Padding { top: 10.0, ..Default::default() });
     list = list.push(section("Devices"));
     let mut drives = 0;
     for d in s.drives() {
@@ -346,20 +347,20 @@ fn side_pane<'a>(s: &'a Files) -> Element<'a, Message> {
         drives += 1;
     }
     if drives == 0 {
-        list = list.push(container(text("No drives plugged in").size(12).style(style::muted)).padding([2, 12]));
+        list = list.push(container(text("No drives plugged in").size(px(12.0)).style(style::muted)).padding([2, 12]));
     }
     list = list.push(section("Network"));
     for d in s.shares() {
         list = list.push(device(d));
     }
     list = list.push(
-        button(row![s.icons.view(&["network-server".into(), "folder-remote".into()], 18.0), text("Connect to Server\u{2026}").size(14)].spacing(10).align_y(Alignment::Center))
+        button(row![s.icons.view(&["network-server".into(), "folder-remote".into()], 18.0), text("Connect to Server\u{2026}").size(px(14.0))].spacing(10).align_y(Alignment::Center))
             .width(Length::Fill)
             .padding([5, 10])
             .style(style::place(false))
             .on_press(Message::Net(Net::ConnectOpen)),
     );
-    container(scrollable(list.padding([10, 8]))).width(220).height(Length::Fill).style(style::chrome).into()
+    container(scrollable(list.padding([10, 8]))).width(px(220.0)).height(Length::Fill).style(style::chrome).into()
 }
 
 /// While an item is being renamed, its name is an edit field.
@@ -371,7 +372,7 @@ fn rename_field<'a>(s: &Files, e: &Entry) -> Option<Element<'a, Message>> {
             .on_input(|v| Message::Act(Action::RenameEdit(v)))
             .on_submit(Message::Act(Action::RenameCommit))
             .style(style::location_input)
-            .size(13)
+            .size(px(13.0))
             .padding([2, 4])
             .into()
     })
@@ -417,7 +418,7 @@ fn icon_view(s: &Files) -> Element<'_, Message> {
             let label: Element<'_, Message> = match rename_field(s, e) {
                 Some(field) => field,
                 None => {
-                    let t = text(fit(&e.name, per_line, 3)).size(13).align_x(Alignment::Center).width(Length::Fill);
+                    let t = text(fit(&e.name, per_line, 3)).size(px(13.0)).align_x(Alignment::Center).width(Length::Fill);
                     if lifted { t.style(style::muted).into() } else { t.into() }
                 }
             };
@@ -427,10 +428,10 @@ fn icon_view(s: &Files) -> Element<'_, Message> {
             // More about each item as you zoom in, as old Nautilus did.
             if zoom >= 4 {
                 let detail = if e.is_dir { item_count(e.items) } else { folder::size_text(e.size) };
-                cell = cell.push(text(detail).size(11).style(style::muted).align_x(Alignment::Center).width(Length::Fill));
+                cell = cell.push(text(detail).size(px(11.0)).style(style::muted).align_x(Alignment::Center).width(Length::Fill));
             }
             if zoom >= 5 {
-                cell = cell.push(text(folder::date_text(e.modified)).size(11).style(style::muted).align_x(Alignment::Center).width(Length::Fill));
+                cell = cell.push(text(folder::date_text(e.modified)).size(px(11.0)).style(style::muted).align_x(Alignment::Center).width(Length::Fill));
             }
             let target = s.drop_target().as_deref() == Some(e.path.as_path());
             let boxed = container(cell).id(Spot::Item(i).id()).width(width).height(height).padding(6).clip(true).style(move |t: &iced::Theme| {
@@ -460,21 +461,21 @@ fn icon_view(s: &Files) -> Element<'_, Message> {
 fn list_header(s: &Files) -> Element<'_, Message> {
     let heading = |key: SortKey, width: Length| {
         let mark = if s.folder.sort == key { if s.folder.reverse { "  \u{25b4}" } else { "  \u{25be}" } } else { "" };
-        button(text(format!("{}{mark}", key.label())).size(13)).width(width).padding([5, 8]).style(style::bar_button(false)).on_press(Message::SortBy(key))
+        button(text(format!("{}{mark}", key.label())).size(px(13.0))).width(width).padding([5, 8]).style(style::bar_button(false)).on_press(Message::SortBy(key))
     };
     // Searching adds a Location column; it shares the free width with Name.
     let name_w = if s.searching() { Length::FillPortion(3) } else { Length::Fill };
     let mut headings = row![
         heading(SortKey::Name, name_w),
-        heading(SortKey::Size, Length::Fixed(110.0)),
-        heading(SortKey::Type, Length::Fixed(210.0)),
+        heading(SortKey::Size, Length::Fixed(px(110.0))),
+        heading(SortKey::Type, Length::Fixed(px(210.0))),
     ];
     if s.searching() {
-        headings = headings.push(container(text("Location").size(13)).width(Length::FillPortion(2)).padding([5, 8]));
+        headings = headings.push(container(text("Location").size(px(13.0))).width(Length::FillPortion(2)).padding([5, 8]));
     }
     container(
         headings
-        .push(heading(SortKey::Modified, Length::Fixed(220.0)))
+        .push(heading(SortKey::Modified, Length::Fixed(px(220.0))))
         .padding([0, 8]),
     )
     .width(Length::Fill)
@@ -494,19 +495,19 @@ fn list_view(s: &Files) -> Element<'_, Message> {
         let mut line = row![
             row![
                 entry_icon(s, e, size),
-                rename_field(s, e).unwrap_or_else(|| text(e.name.clone()).size(14).into())
+                rename_field(s, e).unwrap_or_else(|| text(e.name.clone()).size(px(14.0)).into())
             ]
             .spacing(8)
             .align_y(Alignment::Center)
             .width(if s.searching() { Length::FillPortion(3) } else { Length::Fill }),
-            text(size_text).size(13).width(110),
-            text(if e.note.is_empty() || s.searching() { s.mime.describe(&e.mime) } else { e.note.clone() }).size(13).width(210),
+            text(size_text).size(px(13.0)).width(px(110.0)),
+            text(if e.note.is_empty() || s.searching() { s.mime.describe(&e.mime) } else { e.note.clone() }).size(px(13.0)).width(px(210.0)),
         ];
         if s.searching() {
-            line = line.push(text(e.note.clone()).size(13).width(Length::FillPortion(2)));
+            line = line.push(text(e.note.clone()).size(px(13.0)).width(Length::FillPortion(2)));
         }
         let line = line
-        .push(text(folder::date_text(e.modified)).size(13).width(220))
+        .push(text(folder::date_text(e.modified)).size(px(13.0)).width(px(220.0)))
         .spacing(0)
         .align_y(Alignment::Center);
         let target = s.drop_target().as_deref() == Some(e.path.as_path());
@@ -534,7 +535,7 @@ fn list_view(s: &Files) -> Element<'_, Message> {
 
 fn content(s: &Files) -> Element<'_, Message> {
     if let Some(why) = &s.error {
-        return container(text(why.clone()).size(16).style(style::muted)).center(Length::Fill).style(style::view_area).into();
+        return container(text(why.clone()).size(px(16.0)).style(style::muted)).center(Length::Fill).style(style::view_area).into();
     }
     let body: Element<'_, Message> = if s.visible.is_empty() {
         let words = if s.searching() {
@@ -562,14 +563,14 @@ fn content(s: &Files) -> Element<'_, Message> {
     let mut area = column![];
     if let Some(note) = &s.remote_note {
         // Why this place isn't an ordinary folder, or why part of it is missing.
-        area = area.push(container(text(note.clone()).size(13)).padding([6, 14]).width(Length::Fill).style(style::chrome));
+        area = area.push(container(text(note.clone()).size(px(13.0))).padding([6, 14]).width(Length::Fill).style(style::chrome));
     }
     if s.in_trash() {
         // Old Nautilus's bar across the top of the Trash.
-        let empty = button(text("Empty Trash").size(13)).padding([4, 12]).style(style::crumb(false));
+        let empty = button(text("Empty Trash").size(px(13.0))).padding([4, 12]).style(style::crumb(false));
         let empty = if s.all.is_empty() { empty } else { empty.on_press(Message::Act(Action::EmptyTrash)) };
         area = area.push(
-            container(row![text("Trash").size(14).width(Length::Fill), empty].align_y(Alignment::Center))
+            container(row![text("Trash").size(px(14.0)).width(Length::Fill), empty].align_y(Alignment::Center))
                 .padding([6, 14])
                 .width(Length::Fill)
                 .style(style::chrome),
@@ -619,8 +620,8 @@ fn dropdown(s: &Files, id: MenuId) -> Element<'_, Message> {
             Some(true) => "✓",
             _ => "",
         };
-        let label = if it.enabled { text(it.label).size(14) } else { text(it.label).size(14).style(style::muted) };
-        let line = row![text(mark).size(14).width(18), label.width(Length::Fill), text(it.shortcut).size(12).style(style::muted)]
+        let label = if it.enabled { text(it.label).size(px(14.0)) } else { text(it.label).size(px(14.0)).style(style::muted) };
+        let line = row![text(mark).size(px(14.0)).width(18), label.width(Length::Fill), text(it.shortcut).size(px(12.0)).style(style::muted)]
             .spacing(6)
             .align_y(Alignment::Center);
         list = list.push(button(line).width(Length::Fill).padding([6, 10]).style(style::menu_item(it.enabled)).on_press(Message::Pick(Box::new(it.message))));
@@ -644,8 +645,8 @@ fn tab_bar(s: &Files) -> Element<'_, Message> {
     for i in 0..s.tab_count() {
         let front = i == s.tab;
         let label = row![
-            text(s.tab_label(i)).size(13).width(Length::Fill),
-            button(text("\u{00d7}").size(13)).padding([0, 6]).style(style::crumb(false)).on_press(Message::Tab(TabMsg::Close(i))),
+            text(s.tab_label(i)).size(px(13.0)).width(Length::Fill),
+            button(text("\u{00d7}").size(px(13.0))).padding([0, 6]).style(style::crumb(false)).on_press(Message::Tab(TabMsg::Close(i))),
         ]
         .spacing(4)
         .align_y(Alignment::Center);
@@ -675,7 +676,7 @@ fn page(s: &Files) -> Element<'_, Message> {
         body.height(Length::Fill),
     ];
     if s.prefs.status_bar || s.notice.is_some() {
-        page = page.push(container(text(status_text(s)).size(13)).padding([5, 12]).width(Length::Fill).style(style::status_bar));
+        page = page.push(container(text(status_text(s)).size(px(13.0))).padding([5, 12]).width(Length::Fill).style(style::status_bar));
     }
     let mut layers = stack![page];
     if let Some(id) = s.menu {

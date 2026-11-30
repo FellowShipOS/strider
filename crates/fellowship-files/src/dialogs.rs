@@ -4,6 +4,7 @@
 //! progress, and milestone 3's questions: a share's password, a server's
 //! question, Connect to Server, and Open with Other Application.
 
+use fellowship_theme::fonts::px;
 use iced::widget::{button, checkbox, column, container, mouse_area, pick_list, progress_bar, radio, row, scrollable, space, stack, text, text_input};
 use iced::{Alignment, Element, Length};
 
@@ -21,8 +22,8 @@ fn menu_list(items: Vec<menus::Item>) -> Element<'static, Message> {
             list = list.push(container(container(space()).height(1).width(Length::Fill).style(style::rule)).padding([4, 6]));
         }
         let mark = if it.check == Some(true) { "\u{2713}" } else { "" };
-        let label = if it.enabled { text(it.label).size(14) } else { text(it.label).size(14).style(style::muted) };
-        let line = row![text(mark).size(14).width(18), label.width(Length::Fill), text(it.shortcut).size(12).style(style::muted)]
+        let label = if it.enabled { text(it.label).size(px(14.0)) } else { text(it.label).size(px(14.0)).style(style::muted) };
+        let line = row![text(mark).size(px(14.0)).width(18), label.width(Length::Fill), text(it.shortcut).size(px(12.0)).style(style::muted)]
             .spacing(6)
             .align_y(Alignment::Center);
         let msg = if it.enabled { it.message } else { Message::Act(Action::CloseContext) };
@@ -58,11 +59,11 @@ pub fn place_menu(s: &Files) -> Option<Element<'_, Message>> {
 }
 
 fn primary<'a>(label: &'a str, msg: Message) -> Element<'a, Message> {
-    button(text(label).size(14)).padding([7, 16]).style(style::crumb(true)).on_press(msg).into()
+    button(text(label).size(px(14.0))).padding([7, 16]).style(style::crumb(true)).on_press(msg).into()
 }
 
 fn secondary<'a>(label: &'a str, msg: Message) -> Element<'a, Message> {
-    button(text(label).size(14)).padding([7, 16]).style(style::crumb(false)).on_press(msg).into()
+    button(text(label).size(px(14.0))).padding([7, 16]).style(style::crumb(false)).on_press(msg).into()
 }
 
 /// A dialog in the middle of a dimmed window.
@@ -102,8 +103,8 @@ pub fn confirm(s: &Files) -> Option<Element<'_, Message>> {
         ),
     };
     let body = column![
-        text(title).size(18),
-        text(detail).size(14).style(style::muted),
+        text(title).size(px(18.0)),
+        text(detail).size(px(14.0)).style(style::muted),
         row![space().width(Length::Fill), secondary("Cancel", Message::Act(Action::Confirm(false))), primary(yes, Message::Act(Action::Confirm(true)))].spacing(10),
     ]
     .spacing(14);
@@ -119,7 +120,7 @@ fn describe(s: &Files, path: &std::path::Path) -> Element<'static, Message> {
     };
     let when = folder::date_text(meta.and_then(|m| m.modified().ok()));
     let icon = if path.is_dir() { s.icons.folder(40.0) } else { s.icons.view(&s.mime.icon_names(&s.mime.guess(&path.to_string_lossy(), false)), 40.0) };
-    row![icon, column![text(path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).size(14), text(format!("{size} \u{b7} modified {when}")).size(12).style(style::muted)].spacing(2)]
+    row![icon, column![text(path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).size(px(14.0)), text(format!("{size} \u{b7} modified {when}")).size(px(12.0)).style(style::muted)].spacing(2)]
         .spacing(12)
         .align_y(Alignment::Center)
         .into()
@@ -138,16 +139,16 @@ pub fn conflict(s: &Files) -> Option<Element<'_, Message>> {
         buttons.push(primary("Replace", Message::Act(Action::ConflictAnswer(Answer::Replace))))
     };
     let body = column![
-        text(format!("A {what} named \u{201c}{name}\u{201d} is already here")).size(18),
-        text(if c.both_folders { "Merging puts the items you're copying into the folder that's here." } else { "Replacing moves the one that's here to the Trash." }).size(13).style(style::muted),
-        row![text("Here now").size(12).style(style::heading).width(90), describe(s, &c.target)].align_y(Alignment::Center),
-        row![text("Incoming").size(12).style(style::heading).width(90), describe(s, &c.source)].align_y(Alignment::Center),
+        text(format!("A {what} named \u{201c}{name}\u{201d} is already here")).size(px(18.0)),
+        text(if c.both_folders { "Merging puts the items you're copying into the folder that's here." } else { "Replacing moves the one that's here to the Trash." }).size(px(13.0)).style(style::muted),
+        row![text("Here now").size(px(12.0)).style(style::heading).width(px(90.0)), describe(s, &c.target)].align_y(Alignment::Center),
+        row![text("Incoming").size(px(12.0)).style(style::heading).width(px(90.0)), describe(s, &c.source)].align_y(Alignment::Center),
         row![
-            text("Rename to").size(13).width(90),
-            text_input("New name", &p.name).on_input(|v| Message::Act(Action::ConflictName(v))).style(style::location_input).padding([5, 8]).size(14),
+            text("Rename to").size(px(13.0)).width(px(90.0)),
+            text_input("New name", &p.name).on_input(|v| Message::Act(Action::ConflictName(v))).style(style::location_input).padding([5, 8]).size(px(14.0)),
         ]
         .align_y(Alignment::Center),
-        checkbox(p.all).label("Do this for every name that\u{2019}s taken").on_toggle(|v| Message::Act(Action::ConflictAll(v))).size(16).text_size(13),
+        checkbox(p.all).label("Do this for every name that\u{2019}s taken").on_toggle(|v| Message::Act(Action::ConflictAll(v))).size(16).text_size(px(13.0)),
         buttons,
     ]
     .spacing(14);
@@ -170,7 +171,7 @@ pub fn properties(s: &Files) -> Option<Element<'_, Message>> {
     let icon = if is_dir { s.icons.folder(64.0) } else { s.icons.view(&s.mime.icon_names(&mime), 64.0) };
     let name = p.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into());
     let tab = |label: &'static str, t: Tab| -> Element<'_, Message> {
-        let words = if p.tab == t { text(label).size(13) } else { text(label).size(13).style(style::muted) };
+        let words = if p.tab == t { text(label).size(px(13.0)) } else { text(label).size(px(13.0)).style(style::muted) };
         mouse_area(container(words).padding([5, 12]).style(style::tab(p.tab == t))).on_press(Message::Act(Action::PropertiesTab(t))).into()
     };
     let tabs = row![tab("Basic", Tab::Basic), tab("Permissions", Tab::Permissions), tab("Open With", Tab::OpenWith)].spacing(6).align_y(Alignment::Center);
@@ -191,7 +192,7 @@ pub fn properties(s: &Files) -> Option<Element<'_, Message>> {
     };
     let body = column![
         tabs,
-        row![icon, text(name).size(18)].spacing(14).align_y(Alignment::Center),
+        row![icon, text(name).size(px(18.0))].spacing(14).align_y(Alignment::Center),
         page,
         row![space().width(Length::Fill), primary("Close", Message::Act(Action::CloseProperties))],
     ]
@@ -200,32 +201,32 @@ pub fn properties(s: &Files) -> Option<Element<'_, Message>> {
 }
 
 fn fact<'a>(label: &'a str, value: String) -> iced::widget::Row<'a, Message> {
-    row![text(label).size(13).style(style::muted).width(120), text(value).size(13)].spacing(10).align_y(Alignment::Center)
+    row![text(label).size(px(13.0)).style(style::muted).width(px(120.0)), text(value).size(px(13.0))].spacing(10).align_y(Alignment::Center)
 }
 
 /// A level as a choice when it can be changed, as words when it can't.
 fn level<'a>(folder: bool, now: Option<Access>, enabled: bool, on: impl Fn(Access) -> Message + 'a) -> Element<'a, Message> {
     let shown = now.map(|a| a.to_string()).unwrap_or_else(|| "Special".into());
     if !enabled {
-        return text(shown).size(13).into();
+        return text(shown).size(px(13.0)).into();
     }
     let options: &'static [Access] = if folder { &Access::FOLDER } else { &Access::FILE };
-    pick_list(options, now, on).placeholder("Special").text_size(13).padding([4, 8]).width(230).into()
+    pick_list(options, now, on).placeholder("Special").text_size(px(13.0)).padding([4, 8]).width(px(230.0)).into()
 }
 
 fn permissions_page(p: &crate::actions::Properties) -> Element<'_, Message> {
     let Some(f) = perms::facts(&p.path) else {
-        return text("This item\u{2019}s permissions can\u{2019}t be read.").size(13).style(style::muted).into();
+        return text("This item\u{2019}s permissions can\u{2019}t be read.").size(px(13.0)).style(style::muted).into();
     };
     let mine = f.mine;
     let access = |c: Class| -> Element<'_, Message> {
         let now = Access::of(perms::class_bits(f.mode, c), f.folder);
         let label = if f.folder { "Folder access" } else { "Access" };
-        let mut lines = column![row![text(label).size(13).style(style::muted).width(120), level(f.folder, now, mine, move |a| Message::Act(Action::Perm(PermEdit::Access(c, a))))].spacing(10).align_y(Alignment::Center)].spacing(6);
+        let mut lines = column![row![text(label).size(px(13.0)).style(style::muted).width(px(120.0)), level(f.folder, now, mine, move |a| Message::Act(Action::Perm(PermEdit::Access(c, a))))].spacing(10).align_y(Alignment::Center)].spacing(6);
         if f.folder {
             let files = p.file_access[c.index()];
             lines = lines.push(
-                row![text("File access").size(13).style(style::muted).width(120), level(false, files, mine, move |a| Message::Act(Action::Perm(PermEdit::FileAccess(c, a))))]
+                row![text("File access").size(px(13.0)).style(style::muted).width(px(120.0)), level(false, files, mine, move |a| Message::Act(Action::Perm(PermEdit::FileAccess(c, a))))]
                     .spacing(10)
                     .align_y(Alignment::Center),
             );
@@ -235,58 +236,58 @@ fn permissions_page(p: &crate::actions::Properties) -> Element<'_, Message> {
     let groups: Vec<perms::GroupChoice> = perms::my_groups().into_iter().map(|(g, n)| perms::GroupChoice(g, n)).collect();
     let current = perms::GroupChoice(f.gid, f.group.clone());
     let group: Element<'_, Message> = if mine && groups.len() > 1 {
-        pick_list(groups, Some(current), |g: perms::GroupChoice| Message::Act(Action::Perm(PermEdit::Group(g.0)))).text_size(13).padding([4, 8]).width(230).into()
+        pick_list(groups, Some(current), |g: perms::GroupChoice| Message::Act(Action::Perm(PermEdit::Group(g.0)))).text_size(px(13.0)).padding([4, 8]).width(px(230.0)).into()
     } else {
-        text(f.group.clone()).size(13).into()
+        text(f.group.clone()).size(px(13.0)).into()
     };
     let mut page = column![
         fact("Owner", f.owner.clone()),
         access(Class::Owner),
-        row![text("Group").size(13).style(style::muted).width(120), group].spacing(10).align_y(Alignment::Center),
+        row![text("Group").size(px(13.0)).style(style::muted).width(px(120.0)), group].spacing(10).align_y(Alignment::Center),
         access(Class::Group),
-        text("Others").size(13).style(style::heading),
+        text("Others").size(px(13.0)).style(style::heading),
         access(Class::Others),
     ]
     .spacing(8);
     if !f.folder {
-        let exec = checkbox(perms::executable(f.mode)).label("Allow executing file as program").size(16).text_size(13);
+        let exec = checkbox(perms::executable(f.mode)).label("Allow executing file as program").size(16).text_size(px(13.0));
         page = page.push(if mine { exec.on_toggle(|on| Message::Act(Action::Perm(PermEdit::Exec(on)))) } else { exec });
     }
     if f.folder {
-        let apply = button(text("Apply Permissions to Enclosed Files").size(13)).padding([5, 12]).style(style::crumb(false));
+        let apply = button(text("Apply Permissions to Enclosed Files").size(px(13.0))).padding([5, 12]).style(style::crumb(false));
         page = page.push(if mine { apply.on_press(Message::Act(Action::Perm(PermEdit::ApplyEnclosed))) } else { apply });
     }
     page = page.push(fact("Last changed", folder::date_text(f.changed)));
     if !mine {
-        page = page.push(text("You are not the owner, so you can\u{2019}t change these permissions. Only an administrator can change an item\u{2019}s owner.").size(12).style(style::muted));
+        page = page.push(text("You are not the owner, so you can\u{2019}t change these permissions. Only an administrator can change an item\u{2019}s owner.").size(px(12.0)).style(style::muted));
     } else {
-        page = page.push(text("Changes are made at once; Ctrl+Z undoes them. Only an administrator can change an item\u{2019}s owner.").size(12).style(style::muted));
+        page = page.push(text("Changes are made at once; Ctrl+Z undoes them. Only an administrator can change an item\u{2019}s owner.").size(px(12.0)).style(style::muted));
     }
     page.into()
 }
 
 fn open_with_page<'a>(s: &'a Files, path: &std::path::Path, mime: &str, is_dir: bool) -> Element<'a, Message> {
     if is_dir {
-        return text("Folders open in Strider.").size(13).style(style::muted).into();
+        return text("Folders open in Strider.").size(px(13.0)).style(style::muted).into();
     }
     let apps = s.apps.for_type(mime);
     let what = s.mime.describe(mime);
-    let mut list = column![text(format!("Open \u{201c}{}\u{201d} and other \u{201c}{what}\u{201d} files with:", path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default())).size(13)].spacing(6);
+    let mut list = column![text(format!("Open \u{201c}{}\u{201d} and other \u{201c}{what}\u{201d} files with:", path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default())).size(px(13.0))].spacing(6);
     let default = apps.default.as_ref().map(|a| a.id.clone());
     let all: Vec<crate::apps::App> = apps.default.iter().cloned().chain(apps.others.iter().cloned()).collect();
     if all.is_empty() {
-        list = list.push(text("No app says it opens this kind of file.").size(13).style(style::muted));
+        list = list.push(text("No app says it opens this kind of file.").size(px(13.0)).style(style::muted));
     }
     let chosen = all.iter().position(|a| Some(&a.id) == default.as_ref());
     for (i, app) in all.iter().enumerate().take(8) {
         let id = app.id.clone();
         list = list.push(
-            row![radio("", i, chosen, move |_| Message::Act(Action::SetDefaultApp(id.clone()))).size(15), s.icons.view(&app.icon, 20.0), text(app.name.clone()).size(13)]
+            row![radio("", i, chosen, move |_| Message::Act(Action::SetDefaultApp(id.clone()))).size(px(15.0)), s.icons.view(&app.icon, 20.0), text(app.name.clone()).size(px(13.0))]
                 .spacing(8)
                 .align_y(Alignment::Center),
         );
     }
-    list = list.push(button(text("Open with Other Application\u{2026}").size(13)).padding([5, 12]).style(style::crumb(false)).on_press(Message::Act(Action::OpenWithOther)));
+    list = list.push(button(text("Open with Other Application\u{2026}").size(px(13.0))).padding([5, 12]).style(style::crumb(false)).on_press(Message::Act(Action::OpenWithOther)));
     list.into()
 }
 
@@ -294,14 +295,14 @@ fn open_with_page<'a>(s: &'a Files, path: &std::path::Path, mime: &str, is_dir: 
 pub fn password(s: &Files) -> Option<Element<'_, Message>> {
     let p = s.password.as_ref()?;
     let field = |label: &'static str, value: &str, f: fn(String) -> Message| {
-        row![text(label).size(13).width(100), text_input("", value).on_input(f).style(style::location_input).padding([5, 8]).size(14)].spacing(10).align_y(Alignment::Center)
+        row![text(label).size(px(13.0)).width(px(100.0)), text_input("", value).on_input(f).style(style::location_input).padding([5, 8]).size(px(14.0))].spacing(10).align_y(Alignment::Center)
     };
-    let mut body = column![text(format!("Connect to {}", p.ask.server)).size(18), text(p.ask.message.clone()).size(13).style(style::muted)].spacing(12);
+    let mut body = column![text(format!("Connect to {}", p.ask.server)).size(px(18.0)), text(p.ask.message.clone()).size(px(13.0)).style(style::muted)].spacing(12);
     if p.ask.anonymous_ok {
         body = body.push(
             column![
-                radio("Connect anonymously", true, Some(p.anonymous), |v| Message::Net(Net::PasswordAnonymous(v))).size(15).text_size(13),
-                radio("Connect as user:", false, Some(p.anonymous), |v| Message::Net(Net::PasswordAnonymous(v))).size(15).text_size(13),
+                radio("Connect anonymously", true, Some(p.anonymous), |v| Message::Net(Net::PasswordAnonymous(v))).size(px(15.0)).text_size(px(13.0)),
+                radio("Connect as user:", false, Some(p.anonymous), |v| Message::Net(Net::PasswordAnonymous(v))).size(px(15.0)).text_size(px(13.0)),
             ]
             .spacing(6),
         );
@@ -315,7 +316,7 @@ pub fn password(s: &Files) -> Option<Element<'_, Message>> {
         }
         body = body.push(
             row![
-                text("Password").size(13).width(100),
+                text("Password").size(px(13.0)).width(px(100.0)),
                 text_input("", &p.password)
                     .id(crate::net::PASSWORD_ID)
                     .secure(true)
@@ -323,22 +324,22 @@ pub fn password(s: &Files) -> Option<Element<'_, Message>> {
                     .on_submit(Message::Net(Net::PasswordAnswer(true)))
                     .style(style::location_input)
                     .padding([5, 8])
-                    .size(14),
+                    .size(px(14.0)),
             ]
             .spacing(10)
             .align_y(Alignment::Center),
         );
         let session = crate::gvfs::passwords::available();
         let until_logout: Element<'_, Message> = if session {
-            radio("Remember password until you log out", true, Some(p.remember), |v| Message::Net(Net::PasswordRemember(v))).size(15).text_size(13).into()
+            radio("Remember password until you log out", true, Some(p.remember), |v| Message::Net(Net::PasswordRemember(v))).size(px(15.0)).text_size(px(13.0)).into()
         } else {
-            text("\u{25cb}  Remember password until you log out (this session has no private runtime folder)").size(13).style(style::muted).into()
+            text("\u{25cb}  Remember password until you log out (this session has no private runtime folder)").size(px(13.0)).style(style::muted).into()
         };
         body = body.push(
             column![
-                radio("Don\u{2019}t remember password", false, Some(p.remember), |v| Message::Net(Net::PasswordRemember(v))).size(15).text_size(13),
+                radio("Don\u{2019}t remember password", false, Some(p.remember), |v| Message::Net(Net::PasswordRemember(v))).size(px(15.0)).text_size(px(13.0)),
                 until_logout,
-                text("\u{25cb}  Remember forever \u{2014} needs the login keyring, which isn\u{2019}t built yet").size(13).style(style::muted),
+                text("\u{25cb}  Remember forever \u{2014} needs the login keyring, which isn\u{2019}t built yet").size(px(13.0)).style(style::muted),
             ]
             .spacing(6),
         );
@@ -359,7 +360,7 @@ pub fn question(s: &Files) -> Option<Element<'_, Message>> {
     if q.choices.is_empty() {
         buttons = buttons.push(primary("Close", Message::Net(Net::Choose(None))));
     }
-    let body = column![text(title.to_string()).size(18), text(rest.trim().to_string()).size(13).style(style::muted), buttons].spacing(14);
+    let body = column![text(title.to_string()).size(px(18.0)), text(rest.trim().to_string()).size(px(13.0)).style(style::muted), buttons].spacing(14);
     Some(modal(body.into(), 520.0))
 }
 
@@ -368,15 +369,15 @@ pub fn connect(s: &Files) -> Option<Element<'_, Message>> {
     let f = s.connect.as_ref()?;
     let field = |label: &'static str, value: &str, which: Field| {
         row![
-            text(label).size(13).width(110),
-            text_input("", value).on_input(move |v| Message::Net(Net::ConnectField(which, v))).on_submit(Message::Net(Net::ConnectSubmit)).style(style::location_input).padding([5, 8]).size(14),
+            text(label).size(px(13.0)).width(px(110.0)),
+            text_input("", value).on_input(move |v| Message::Net(Net::ConnectField(which, v))).on_submit(Message::Net(Net::ConnectSubmit)).style(style::location_input).padding([5, 8]).size(px(14.0)),
         ]
         .spacing(10)
         .align_y(Alignment::Center)
     };
     let mut body = column![
-        text("Connect to Server").size(18),
-        row![text("Service type").size(13).width(110), pick_list(Service::ALL, Some(f.service), |v| Message::Net(Net::ConnectService(v))).text_size(13).padding([4, 8])]
+        text("Connect to Server").size(px(18.0)),
+        row![text("Service type").size(px(13.0)).width(px(110.0)), pick_list(Service::ALL, Some(f.service), |v| Message::Net(Net::ConnectService(v))).text_size(px(13.0)).padding([4, 8])]
             .spacing(10)
             .align_y(Alignment::Center),
     ]
@@ -386,19 +387,19 @@ pub fn connect(s: &Files) -> Option<Element<'_, Message>> {
     } else {
         body = body.push(
             row![
-                text("Server").size(13).width(110),
+                text("Server").size(px(13.0)).width(px(110.0)),
                 text_input("nas.local", &f.server)
                     .id(crate::net::CONNECT_SERVER_ID)
                     .on_input(|v| Message::Net(Net::ConnectField(Field::Server, v)))
                     .on_submit(Message::Net(Net::ConnectSubmit))
                     .style(style::location_input)
                     .padding([5, 8])
-                    .size(14),
+                    .size(px(14.0)),
             ]
             .spacing(10)
             .align_y(Alignment::Center),
         );
-        body = body.push(text("Optional information").size(13).style(style::heading));
+        body = body.push(text("Optional information").size(px(13.0)).style(style::heading));
         body = body.push(field("Port", &f.port, Field::Port));
         if f.service == Service::Windows {
             body = body.push(field("Share", &f.share, Field::Share));
@@ -412,11 +413,11 @@ pub fn connect(s: &Files) -> Option<Element<'_, Message>> {
         }
     }
     if let Some(why) = &f.error {
-        body = body.push(text(why.clone()).size(13).style(style::muted));
+        body = body.push(text(why.clone()).size(px(13.0)).style(style::muted));
     }
     // Old Nautilus's "Add bookmark": the share is in the side pane and the
     // Bookmarks menu from then on, and connects again from there.
-    body = body.push(checkbox(f.bookmark).label("Add bookmark").on_toggle(|v| Message::Net(Net::ConnectBookmark(v))).size(16).text_size(13));
+    body = body.push(checkbox(f.bookmark).label("Add bookmark").on_toggle(|v| Message::Net(Net::ConnectBookmark(v))).size(16).text_size(px(13.0)));
     if f.bookmark {
         body = body.push(field("Bookmark name", &f.bookmark_name, Field::BookmarkName));
     }
@@ -434,41 +435,41 @@ pub fn bookmarks(s: &Files) -> Option<Element<'_, Message>> {
     for (i, b) in ed.list.iter().enumerate() {
         let chosen = ed.chosen == Some(i);
         let icon = if b.is_remote() { "folder-remote" } else { "folder" };
-        let line = container(row![s.icons.view(&[icon.to_string()], 18.0), text(b.name()).size(13)].spacing(8).align_y(Alignment::Center))
+        let line = container(row![s.icons.view(&[icon.to_string()], 18.0), text(b.name()).size(px(13.0))].spacing(8).align_y(Alignment::Center))
             .padding([5, 10])
             .width(Length::Fill)
             .style(style::item(chosen));
         list = list.push(mouse_area(line).on_press(Message::Mark(Mark::Pick(i))));
     }
     if ed.list.is_empty() {
-        list = list.push(container(text("No bookmarks yet. Press Ctrl+D in a folder to add one.").size(13).style(style::muted)).padding(10));
+        list = list.push(container(text("No bookmarks yet. Press Ctrl+D in a folder to add one.").size(px(13.0)).style(style::muted)).padding(10));
     }
     let any = ed.chosen.is_some();
     let small = |label: &'static str, msg: Message, on: bool| {
-        let b = button(text(label).size(13)).padding([5, 12]).style(style::crumb(false));
+        let b = button(text(label).size(px(13.0))).padding([5, 12]).style(style::crumb(false));
         if on { b.on_press(msg) } else { b }
     };
     let first = ed.chosen == Some(0);
     let last = ed.chosen.is_some_and(|i| i + 1 >= ed.list.len());
     let field = |label: &'static str, value: &str, id: Option<&'static str>, on: fn(String) -> Message| {
-        let mut input = text_input("", value).on_input(on).on_submit(Message::Mark(Mark::Commit)).style(style::location_input).padding([5, 8]).size(14);
+        let mut input = text_input("", value).on_input(on).on_submit(Message::Mark(Mark::Commit)).style(style::location_input).padding([5, 8]).size(px(14.0));
         if let Some(id) = id {
             input = input.id(id);
         }
-        column![text(label).size(13), input].spacing(4)
+        column![text(label).size(px(13.0)), input].spacing(4)
     };
     let detail = if any {
         column![
             field("Name", &ed.name, Some(EDIT_NAME_ID), |v| Message::Mark(Mark::Name(v))),
             field("Location", &ed.location, None, |v| Message::Mark(Mark::Location(v))),
-            text("Press Enter to keep a change.").size(12).style(style::muted),
+            text("Press Enter to keep a change.").size(px(12.0)).style(style::muted),
         ]
         .spacing(12)
     } else {
-        column![text("Choose a bookmark to change it.").size(13).style(style::muted)]
+        column![text("Choose a bookmark to change it.").size(px(13.0)).style(style::muted)]
     };
     let body = column![
-        text("Edit Bookmarks").size(18),
+        text("Edit Bookmarks").size(px(18.0)),
         row![
             container(scrollable(list)).width(260).height(300).style(style::view_area),
             column![detail, space().height(Length::Fill), row![small("Up", Message::Mark(Mark::Move(true)), any && !first), small("Down", Message::Mark(Mark::Move(false)), any && !last), small("Remove", Message::Mark(Mark::Remove), any)].spacing(8)]
@@ -477,7 +478,7 @@ pub fn bookmarks(s: &Files) -> Option<Element<'_, Message>> {
                 .height(300),
         ]
         .spacing(16),
-        row![text("Bookmarks are shared with the file dialogs. Ctrl+Z undoes a change.").size(12).style(style::muted), space().width(Length::Fill), primary("Close", Message::Mark(Mark::Close))].spacing(10).align_y(Alignment::Center),
+        row![text("Bookmarks are shared with the file dialogs. Ctrl+Z undoes a change.").size(px(12.0)).style(style::muted), space().width(Length::Fill), primary("Close", Message::Mark(Mark::Close))].spacing(10).align_y(Alignment::Center),
     ]
     .spacing(14);
     Some(modal(body.into(), 640.0))
@@ -494,20 +495,20 @@ pub fn open_with(s: &Files) -> Option<Element<'_, Message>> {
     let mut list = column![].spacing(1);
     for app in c.shown() {
         let chosen = c.chosen.as_deref() == Some(app.id.as_str());
-        let line = container(row![s.icons.view(&app.icon, 22.0), text(app.name.clone()).size(13)].spacing(10).align_y(Alignment::Center))
+        let line = container(row![s.icons.view(&app.icon, 22.0), text(app.name.clone()).size(px(13.0))].spacing(10).align_y(Alignment::Center))
             .padding([5, 10])
             .width(Length::Fill)
             .style(style::item(chosen));
         list = list.push(mouse_area(line).on_press(Message::Act(Action::OpenWithPick(app.id.clone()))).on_double_click(Message::Act(Action::OpenWithChosen)));
     }
-    let open = button(text("Open").size(14)).padding([7, 16]).style(style::crumb(true));
+    let open = button(text("Open").size(px(14.0))).padding([7, 16]).style(style::crumb(true));
     let open = if c.chosen.is_some() { open.on_press(Message::Act(Action::OpenWithChosen)) } else { open };
     let body = column![
-        text("Open with Other Application").size(18),
-        text(format!("Choose an app to open {name}")).size(13).style(style::muted),
-        text_input("Type to find an app", &c.filter).id(crate::actions::OPEN_WITH_ID).on_input(|v| Message::Act(Action::OpenWithFilter(v))).style(style::location_input).padding([5, 8]).size(14),
+        text("Open with Other Application").size(px(18.0)),
+        text(format!("Choose an app to open {name}")).size(px(13.0)).style(style::muted),
+        text_input("Type to find an app", &c.filter).id(crate::actions::OPEN_WITH_ID).on_input(|v| Message::Act(Action::OpenWithFilter(v))).style(style::location_input).padding([5, 8]).size(px(14.0)),
         container(scrollable(list)).height(300).style(style::view_area),
-        checkbox(c.remember).label(format!("Remember this application for \u{201c}{what}\u{201d} files")).on_toggle(|v| Message::Act(Action::OpenWithRemember(v))).size(16).text_size(13),
+        checkbox(c.remember).label(format!("Remember this application for \u{201c}{what}\u{201d} files")).on_toggle(|v| Message::Act(Action::OpenWithRemember(v))).size(16).text_size(px(13.0)),
         row![space().width(Length::Fill), secondary("Cancel", Message::Act(Action::OpenWithCancel)), open].spacing(10),
     ]
     .spacing(12);
@@ -520,16 +521,16 @@ pub fn progress(s: &Files) -> Option<Element<'_, Message>> {
     if slow.is_empty() {
         return None;
     }
-    let mut list = column![text("File Operations").size(13).style(style::heading)].spacing(10);
+    let mut list = column![text("File Operations").size(px(13.0)).style(style::heading)].spacing(10);
     for r in slow {
         let fraction = if r.total > 0 { r.done as f32 / r.total as f32 } else { 0.0 };
         let detail = if r.total > 1000 { format!("{} of {}", folder::size_text(r.done), folder::size_text(r.total)) } else { String::new() };
         list = list.push(
             column![
-                row![text(r.title.clone()).size(13).width(Length::Fill), button(text("Cancel").size(12)).padding([3, 10]).style(style::crumb(false)).on_press(Message::Act(Action::CancelOp(r.id)))]
+                row![text(r.title.clone()).size(px(13.0)).width(Length::Fill), button(text("Cancel").size(px(12.0))).padding([3, 10]).style(style::crumb(false)).on_press(Message::Act(Action::CancelOp(r.id)))]
                     .align_y(Alignment::Center),
                 progress_bar(0.0..=1.0, fraction).girth(6),
-                text(format!("{} {detail}", r.now)).size(11).style(style::muted),
+                text(format!("{} {detail}", r.now)).size(px(11.0)).style(style::muted),
             ]
             .spacing(4),
         );
@@ -551,7 +552,7 @@ pub fn drag_label(s: &Files) -> Option<Element<'_, Message>> {
     };
     let into = s.drop_target().map(|t| crate::view::folder_name(&t)).unwrap_or_else(|| "nowhere".into());
     let verb = if s.modifiers.alt() { "Drop on" } else if s.modifiers.control() { "Copy to" } else { "Move to" };
-    let label = container(text(format!("{what} \u{2192} {verb} {into}")).size(12)).padding([4, 10]).style(style::menu);
+    let label = container(text(format!("{what} \u{2192} {verb} {into}")).size(px(12.0))).padding([4, 10]).style(style::menu);
     Some(column![space().height(s.cursor.y + 18.0), row![space().width(s.cursor.x + 14.0), label]].into())
 }
 
@@ -593,9 +594,9 @@ pub fn place_properties(s: &Files) -> Option<Element<'_, Message>> {
             column![
                 progress_bar(0.0..=1.0, share).girth(14),
                 row![
-                    text(format!("Used: {}", folder::size_text(fs.used))).size(13).width(Length::Fill),
-                    text(format!("Free: {}", folder::size_text(fs.free))).size(13).width(Length::Fill),
-                    text(format!("Total: {}", folder::size_text(fs.size))).size(13),
+                    text(format!("Used: {}", folder::size_text(fs.used))).size(px(13.0)).width(Length::Fill),
+                    text(format!("Free: {}", folder::size_text(fs.free))).size(px(13.0)).width(Length::Fill),
+                    text(format!("Total: {}", folder::size_text(fs.size))).size(px(13.0)),
                 ],
             ]
             .spacing(8)
@@ -605,12 +606,12 @@ pub fn place_properties(s: &Files) -> Option<Element<'_, Message>> {
             Some(why) => format!("How full it is can\u{2019}t be read: {why}"),
             None => "It doesn\u{2019}t say how big it is.".to_string(),
         })
-        .size(13)
+        .size(px(13.0))
         .style(style::muted)
         .into(),
-        (None, Some(_)) => text("Reading how full it is\u{2026}").size(13).style(style::muted).into(),
-        (None, None) if p.network => text("Open one of its shares to see how much space it has.").size(13).style(style::muted).into(),
-        (None, None) => text("Open it to see how much space it has.").size(13).style(style::muted).into(),
+        (None, Some(_)) => text("Reading how full it is\u{2026}").size(px(13.0)).style(style::muted).into(),
+        (None, None) if p.network => text("Open one of its shares to see how much space it has.").size(px(13.0)).style(style::muted).into(),
+        (None, None) => text("Open it to see how much space it has.").size(px(13.0)).style(style::muted).into(),
     };
     let mut buttons = row![space().width(Length::Fill)].spacing(10);
     if let (Some(key), true) = (&p.key, p.can_eject) {
@@ -620,11 +621,11 @@ pub fn place_properties(s: &Files) -> Option<Element<'_, Message>> {
     buttons = buttons.push(secondary("Open", Message::Pick(Box::new(Message::Go(p.open.clone())))));
     buttons = buttons.push(primary("Close", Message::Net(Net::ClosePlaceProps)));
     let body = column![
-        row![s.icons.view(&p.icon, 64.0), column![text(p.name.clone()).size(18), text(if p.mounted { "Connected" } else { "Not connected" }).size(13).style(style::muted)].spacing(4)]
+        row![s.icons.view(&p.icon, 64.0), column![text(p.name.clone()).size(px(18.0)), text(if p.mounted { "Connected" } else { "Not connected" }).size(px(13.0)).style(style::muted)].spacing(4)]
             .spacing(14)
             .align_y(Alignment::Center),
         facts,
-        text("Space").size(13).style(style::heading),
+        text("Space").size(px(13.0)).style(style::heading),
         room,
         buttons,
     ]
@@ -641,21 +642,21 @@ pub fn compress(s: &Files) -> Option<Element<'_, Message>> {
         many => format!("{} items", many.len()),
     };
     let mut body = column![
-        text("Compress").size(18),
-        text(format!("Make an archive of {what} in this folder.")).size(13).style(style::muted),
+        text("Compress").size(px(18.0)),
+        text(format!("Make an archive of {what} in this folder.")).size(px(13.0)).style(style::muted),
         row![
-            text("Name").size(13).width(80),
-            text_input("Archive", &f.name).id(COMPRESS_ID).on_input(|v| Message::Act(Action::CompressName(v))).on_submit(Message::Act(Action::CompressCreate)).style(style::location_input).padding([5, 8]).size(14),
+            text("Name").size(px(13.0)).width(px(80.0)),
+            text_input("Archive", &f.name).id(COMPRESS_ID).on_input(|v| Message::Act(Action::CompressName(v))).on_submit(Message::Act(Action::CompressCreate)).style(style::location_input).padding([5, 8]).size(px(14.0)),
         ]
         .spacing(10)
         .align_y(Alignment::Center),
-        row![text("Kind").size(13).width(80), pick_list(Format::ALL, Some(f.format), |v| Message::Act(Action::CompressFormat(v))).text_size(13).padding([4, 8])]
+        row![text("Kind").size(px(13.0)).width(px(80.0)), pick_list(Format::ALL, Some(f.format), |v| Message::Act(Action::CompressFormat(v))).text_size(px(13.0)).padding([4, 8])]
             .spacing(10)
             .align_y(Alignment::Center),
     ]
     .spacing(12);
     if let Some(why) = &f.error {
-        body = body.push(text(why.clone()).size(13).style(style::muted));
+        body = body.push(text(why.clone()).size(px(13.0)).style(style::muted));
     }
     body = body.push(row![space().width(Length::Fill), secondary("Cancel", Message::Act(Action::CompressCancel)), primary("Create", Message::Act(Action::CompressCreate))].spacing(10));
     Some(modal(body.into(), 480.0))
