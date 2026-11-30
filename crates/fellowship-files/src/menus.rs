@@ -16,10 +16,24 @@ pub struct Item {
     pub check: Option<bool>,
     pub enabled: bool,
     pub rule_before: bool,
+    /// Child items shown in a flyout submenu beside this row.
+    pub submenu: Vec<Item>,
 }
 
 fn item(label: impl Into<String>, shortcut: &'static str, message: Message) -> Item {
-    Item { label: label.into(), shortcut, message, check: None, enabled: true, rule_before: false }
+    Item { label: label.into(), shortcut, message, check: None, enabled: true, rule_before: false, submenu: Vec::new() }
+}
+
+fn submenu(label: impl Into<String>, children: Vec<Item>) -> Item {
+    Item {
+        label: label.into(),
+        shortcut: "\u{25b8}",
+        message: Message::Act(Action::CloseContext),
+        check: None,
+        enabled: true,
+        rule_before: false,
+        submenu: children,
+    }
 }
 
 fn waiting(label: &'static str, shortcut: &'static str, why: &'static str) -> Item {
@@ -111,6 +125,18 @@ fn open_items(s: &Files) -> Vec<Item> {
     v
 }
 
+fn create_new_items(templates: &[places::Template]) -> Vec<Item> {
+    let mut create = vec![
+        act("Folder\u{2026}", "Shift+Ctrl+N", Action::NewFolder),
+        act("Empty File", "", Action::NewFile { stem: "untitled document", ext: "" }),
+        act("Text File", "", Action::NewFile { stem: "untitled document", ext: ".txt" }),
+    ];
+    for (idx, tpl) in templates.iter().enumerate() {
+        create.push(act(tpl.name.clone(), "", Action::NewFromTemplate(tpl.path.clone())).rule_if(idx == 0));
+    }
+    create
+}
+
 /// The right-click menu: for an item (and whatever else is selected with
 /// it), or for empty space in the folder.
 pub fn context(s: &Files, on_item: bool) -> Vec<Item> {
@@ -129,18 +155,28 @@ pub fn context(s: &Files, on_item: bool) -> Vec<Item> {
     }
     match (on_item, trash) {
         (true, false) => {
+            let picked: Vec<&crate::folder::Entry> = s.visible.iter().zip(&s.selected).filter(|(_, x)| **x).map(|(e, _)| e).collect();
             let mut v = open_items(s);
-            let archives = s.visible.iter().zip(&s.selected).filter(|(_, x)| **x).all(|(e, _)| !e.is_dir && crate::archive::is_archive(&e.name));
+            let archives = !picked.is_empty() && picked.iter().all(|e| !e.is_dir && crate::archive::is_archive(&e.name));
             if archives {
                 v.push(act("Extract Here", "", Action::ExtractHere).rule());
             }
             v.push(act("Compress\u{2026}", "", Action::CompressOpen).rule_if(!archives));
+            v.push(act("Cut", "Ctrl+X", Action::Cut).rule());
+            v.push(act("Copy", "Ctrl+C", Action::Copy));
+            if let [only] = picked.as_slice() {
+                if only.is_dir {
+                    v.push(act("Paste into Folder", "", Action::PasteInto(only.path.clone())));
+                }
+            }
+            v.push(act("Duplicate", "", Action::Duplicate));
+            v.push(act("Make Link", "", Action::MakeLink));
+            v.push(act("Copy Path", "", Action::CopyPath));
             v.extend([
-            act("Cut", "Ctrl+X", Action::Cut).rule(),
-            act("Copy", "Ctrl+C", Action::Copy),
-            act("Rename…", "F2", Action::StartRename).rule(),
-            act("Move to Trash", "Delete", Action::Trash),
-            act("Properties", "Alt+Enter", Action::Properties).rule(),
+                act("Rename\u{2026}", "F2", Action::StartRename).enabled(picked.len() == 1).rule(),
+                act("Move to Trash", "Delete", Action::Trash),
+                act("Delete Permanently", "Shift+Delete", Action::Delete),
+                act("Properties", "Alt+Enter", Action::Properties).rule(),
             ]);
             v
         }
@@ -149,15 +185,39 @@ pub fn context(s: &Files, on_item: bool) -> Vec<Item> {
             act("Delete Permanently", "Shift+Delete", Action::Delete),
             act("Properties", "Alt+Enter", Action::Properties).rule(),
         ],
-        (false, false) => vec![
-            act("Create Folder", "Shift+Ctrl+N", Action::NewFolder),
-            act("Paste", "Ctrl+V", Action::Paste),
-            folder_terminal(&s.dir).rule(),
-            item("Select All", "Ctrl+A", Message::SelectAll).rule(),
-            item("Show Hidden Files", "Ctrl+H", Message::ToggleHidden).check(s.prefs.show_hidden),
-            act(undo_label("Undo", s.undo.last()), "Ctrl+Z", Action::Undo).enabled(!s.undo.is_empty()).rule(),
-            act("Properties", "Alt+Enter", Action::Properties).rule(),
-        ],
+        (false, false) => {
+            let f = &s.folder;
+            let create = create_new_items(&s.templates);
+            let sort = vec![
+                item("Name", "", Message::SetSort(SortKey::Name)).check(f.sort == SortKey::Name),
+                item("Size", "", Message::SetSort(SortKey::Size)).check(f.sort == SortKey::Size),
+                item("Type", "", Message::SetSort(SortKey::Type)).check(f.sort == SortKey::Type),
+                item("Modification Date", "", Message::SetSort(SortKey::Modified)).check(f.sort == SortKey::Modified),
+                item("Reversed Order", "", Message::ToggleReverse).check(f.reverse).rule(),
+            ];
+            let view_mode = vec![
+                item("Icons", "Ctrl+1", Message::SetView(ViewKind::Icons)).check(f.view == ViewKind::Icons),
+                item("List", "Ctrl+2", Message::SetView(ViewKind::List)).check(f.view == ViewKind::List),
+                item("Zoom In", "Ctrl++", Message::ZoomIn).rule(),
+                item("Zoom Out", "Ctrl+-", Message::ZoomOut),
+                item("Normal Size", "Ctrl+0", Message::ZoomNormal),
+            ];
+            vec![
+                submenu("Create New", create),
+                act("Paste", "Ctrl+V", Action::Paste),
+                folder_terminal(&s.dir).rule(),
+                item("Reload", "F5", Message::Reload),
+                item("Add Bookmark", "Ctrl+D", Message::Mark(crate::bookmarks::Mark::Add)),
+                submenu("Sort By", sort).rule(),
+                submenu("View Mode", view_mode),
+                item("Show Hidden Files", "Ctrl+H", Message::ToggleHidden).check(s.prefs.show_hidden),
+                item("Select All", "Ctrl+A", Message::SelectAll).rule(),
+                item("Invert Selection", "Shift+Ctrl+I", Message::InvertSelection),
+                act(undo_label("Undo", s.undo.last()), "Ctrl+Z", Action::Undo).enabled(!s.undo.is_empty()).rule(),
+                act(undo_label("Redo", s.redo.last()), "Shift+Ctrl+Z", Action::Redo).enabled(!s.redo.is_empty()),
+                act("Properties", "Alt+Enter", Action::Properties).rule(),
+            ]
+        }
         (false, true) => vec![act("Empty Trash", "", Action::EmptyTrash), item("Select All", "Ctrl+A", Message::SelectAll)],
     }
 }
@@ -291,5 +351,23 @@ pub fn items(id: MenuId, s: &Files) -> Vec<Item> {
             v
         }
         MenuId::Help => vec![item("About Strider", "", Message::About)],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_new_lists_templates_after_builtin_entries() {
+        let tpls = vec![
+            places::Template { name: "Letter.odt".into(), path: "/tmp/Letter.odt".into() },
+            places::Template { name: "Script.sh".into(), path: "/tmp/Script.sh".into() },
+        ];
+        let items = create_new_items(&tpls);
+        let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, vec!["Folder\u{2026}", "Empty File", "Text File", "Letter.odt", "Script.sh"]);
+        assert!(items[3].rule_before);
+        assert!(!items[4].rule_before);
     }
 }

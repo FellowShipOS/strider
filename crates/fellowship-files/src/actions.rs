@@ -18,6 +18,8 @@ const UNDO_LIMIT: usize = 50;
 #[derive(Debug, Clone)]
 pub enum Action {
     NewFolder,
+    NewFile { stem: &'static str, ext: &'static str },
+    NewFromTemplate(PathBuf),
     StartRename,
     RenameEdit(String),
     RenameCommit,
@@ -25,7 +27,11 @@ pub enum Action {
     Copy,
     Cut,
     Paste,
-    Pasted(Option<String>),
+    PasteInto(PathBuf),
+    Pasted(Option<String>, PathBuf),
+    Duplicate,
+    MakeLink,
+    CopyPath,
     Trash,
     /// Delete for good: asks first.
     Delete,
@@ -41,6 +47,8 @@ pub enum Action {
     ConflictAll(bool),
     /// Right-click on an item (by index) or on empty space.
     Context(Option<usize>),
+    /// Hover/open or close a flyout submenu inside the open context menu.
+    ContextSubmenu(Option<usize>),
     CloseContext,
     Properties,
     PropertiesTotal(PathBuf, u64, u64),
@@ -106,7 +114,7 @@ pub enum Confirm {
     NoTrash(Vec<PathBuf>),
     /// Undo would trash what it made, where there's no Trash: delete it
     /// for good instead? (What it was made from is untouched.)
-    UndoNoTrash(Vec<PathBuf>, &'static str),
+    UndoNoTrash(Vec<ops::Snapshot>, &'static str),
 }
 
 pub struct ConflictPrompt {
@@ -128,6 +136,11 @@ pub struct Properties {
 
 /// What can't be done in a place that isn't a folder on disk.
 const NOT_HERE: &str = "This lists places, not files: open one to work with what\u{2019}s inside.";
+
+/// Plain-text paths joined by newlines, for "Copy Path".
+pub fn paths_clipboard_text(paths: &[PathBuf]) -> String {
+    paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n")
+}
 
 /// How a file list travels on the clipboard: Nautilus's own text form, so
 /// Strider windows (each its own program) and Nautilus understand each other.
@@ -232,7 +245,7 @@ impl Files {
     pub fn act(&mut self, action: Action) -> Task<Message> {
         let changes_files = matches!(
             action,
-            Action::NewFolder | Action::StartRename | Action::Copy | Action::Cut | Action::Paste | Action::Trash | Action::Delete | Action::Restore | Action::Properties
+            Action::NewFolder | Action::NewFile { .. } | Action::NewFromTemplate(_) | Action::StartRename | Action::Copy | Action::Cut | Action::Paste | Action::PasteInto(_) | Action::Duplicate | Action::MakeLink | Action::Trash | Action::Delete | Action::Restore | Action::Properties
                 | Action::ExtractHere | Action::CompressOpen
         );
         // Properties of a drive, share or server listed in Computer or Network.
@@ -247,18 +260,60 @@ impl Files {
             return Task::none();
         }
         match action {
-            Action::NewFolder => match ops::new_folder(&self.dir) {
-                Ok((path, record)) => {
-                    self.remember(record, Direction::Do);
-                    let _ = self.reload();
-                    let select = self.select_path(&path);
-                    Task::batch([select, self.act(Action::StartRename)])
+            Action::NewFolder => {
+                if self.in_trash() {
+                    self.notice("Folders can't be created in the Trash.");
+                    return Task::none();
                 }
-                Err(e) => {
-                    self.notice(e);
-                    Task::none()
+                match ops::new_folder(&self.dir) {
+                    Ok((path, record)) => {
+                        self.remember(record, Direction::Do);
+                        let _ = self.reload();
+                        let select = self.select_path(&path);
+                        Task::batch([select, self.act(Action::StartRename)])
+                    }
+                    Err(e) => {
+                        self.notice(e);
+                        Task::none()
+                    }
                 }
-            },
+            }
+            Action::NewFile { stem, ext } => {
+                if self.in_trash() {
+                    self.notice("Files can't be created in the Trash.");
+                    return Task::none();
+                }
+                match ops::new_file(&self.dir, stem, ext) {
+                    Ok((path, record)) => {
+                        self.remember(record, Direction::Do);
+                        let _ = self.reload();
+                        let select = self.select_path(&path);
+                        Task::batch([select, self.act(Action::StartRename)])
+                    }
+                    Err(e) => {
+                        self.notice(e);
+                        Task::none()
+                    }
+                }
+            }
+            Action::NewFromTemplate(template) => {
+                if self.in_trash() {
+                    self.notice("Files can't be created in the Trash.");
+                    return Task::none();
+                }
+                match ops::new_from_template(&self.dir, &template) {
+                    Ok((path, record)) => {
+                        self.remember(record, Direction::Do);
+                        let _ = self.reload();
+                        let select = self.select_path(&path);
+                        Task::batch([select, self.act(Action::StartRename)])
+                    }
+                    Err(e) => {
+                        self.notice(e);
+                        Task::none()
+                    }
+                }
+            }
             Action::StartRename => {
                 let Some(path) = self.selected_paths().first().cloned() else { return Task::none() };
                 if self.in_trash() {
@@ -319,8 +374,22 @@ impl Files {
                 keep_clipboard(&text);
                 iced::clipboard::write(text)
             }
-            Action::Paste => iced::clipboard::read().map(|t| Message::Act(Action::Pasted(t))),
-            Action::Pasted(text) => {
+            Action::Paste => {
+                let dest = self.dir.clone();
+                iced::clipboard::read().map(move |t| Message::Act(Action::Pasted(t, dest.clone())))
+            }
+            Action::PasteInto(dest) => {
+                if self.in_trash() || trash::is_trash_folder(&dest) {
+                    self.notice("Things can't be pasted into the Trash.");
+                    return Task::none();
+                }
+                if !dest.is_dir() {
+                    self.notice("That folder is no longer there.");
+                    return Task::none();
+                }
+                iced::clipboard::read().map(move |t| Message::Act(Action::Pasted(t, dest.clone())))
+            }
+            Action::Pasted(text, dest) => {
                 let text = match text.filter(|t| !t.trim().is_empty()) {
                     Some(t) => Some(t),
                     None => kept_clipboard().and_then(|f| std::fs::read_to_string(f).ok()),
@@ -329,11 +398,14 @@ impl Files {
                     self.notice("There's nothing to paste.");
                     return Task::none();
                 };
-                if self.in_trash() {
+                if self.in_trash() || trash::is_trash_folder(&dest) {
                     self.notice("Things can't be pasted into the Trash.");
                     return Task::none();
                 }
-                let dest = self.dir.clone();
+                if !dest.is_dir() {
+                    self.notice("That folder is no longer there.");
+                    return Task::none();
+                }
                 if cut {
                     // A cut is used up by its paste.
                     keep_clipboard("");
@@ -341,6 +413,37 @@ impl Files {
                 } else {
                     self.run_job(Job::Copy { sources: paths, dest }, Direction::Do)
                 }
+            }
+            Action::Duplicate => {
+                let paths = self.selected_paths();
+                if paths.is_empty() || self.in_trash() {
+                    return Task::none();
+                }
+                self.run_job(Job::Duplicate(paths), Direction::Do)
+            }
+            Action::MakeLink => {
+                let paths = self.selected_paths();
+                if paths.is_empty() || self.in_trash() {
+                    return Task::none();
+                }
+                let (record, errors) = ops::link_in_place(&paths);
+                if let Some(r) = record {
+                    self.remember(r, Direction::Do);
+                }
+                if let Some(e) = errors.first() {
+                    self.notice(e.clone());
+                }
+                self.reload()
+            }
+            Action::CopyPath => {
+                let paths = self.selected_paths();
+                if paths.is_empty() {
+                    return Task::none();
+                }
+                let n = paths.len();
+                let text = paths_clipboard_text(&paths);
+                self.notice(if n == 1 { "Copied path to clipboard.".to_string() } else { format!("Copied {n} paths to clipboard.") });
+                iced::clipboard::write(text)
             }
             Action::Trash => {
                 let paths = self.selected_paths();
@@ -381,17 +484,17 @@ impl Files {
             }
             Action::Confirm(yes) => match self.confirm.take() {
                 Some(Confirm::Delete(paths) | Confirm::EmptyTrash(paths) | Confirm::NoTrash(paths)) if yes => self.run_job(Job::Delete(paths), Direction::Do),
-                Some(Confirm::UndoNoTrash(paths, _)) if yes => {
+                Some(Confirm::UndoNoTrash(snaps, _)) if yes => {
                     // The undo record is used up: deleted for good can't be redone.
                     self.undo.pop();
-                    self.run_job(Job::Delete(paths), Direction::Undo)
+                    self.run_job(Job::DeleteVerified(snaps), Direction::Undo)
                 }
                 _ => Task::none(),
             },
             Action::Undo => match self.undo.last() {
                 Some(record) if !undo_has_trash(record).is_empty() => {
-                    let paths = undo_has_trash(record);
-                    self.confirm = Some(Confirm::UndoNoTrash(paths, record.label()));
+                    let snaps = undo_has_trash(record);
+                    self.confirm = Some(Confirm::UndoNoTrash(snaps, record.label()));
                     Task::none()
                 }
                 Some(_) => {
@@ -495,27 +598,30 @@ impl Files {
             }
             Action::Context(item) => {
                 self.menu = None;
-                match item {
-                    Some(i) => {
-                        if !self.selected.get(i).copied().unwrap_or(false) {
-                            let _ = self.select_index(i);
-                        }
-                    }
-                    None => {
-                        self.selected.fill(false);
-                    }
+                self.context_submenu = None;
+                if let Some(i) = select_for_context(&mut self.selected, item) {
+                    let _ = self.select_index(i);
+                }
+                if item.is_none() {
+                    self.templates = places::templates();
                 }
                 self.context = Some((item, self.cursor));
                 Task::none()
             }
+            Action::ContextSubmenu(idx) => {
+                self.context_submenu = idx;
+                Task::none()
+            }
             Action::CloseContext => {
                 self.context = None;
+                self.context_submenu = None;
                 self.place_menu = None;
                 Task::none()
             }
             Action::PlaceMenu(path, mark) => {
                 self.menu = None;
                 self.context = None;
+                self.context_submenu = None;
                 self.place_menu = Some((path, mark, self.cursor));
                 Task::none()
             }
@@ -719,15 +825,28 @@ impl Files {
     }
 }
 
-/// What undoing a record would move to the Trash, if any of it is where
-/// there's no Trash: those need asking about first.
-fn undo_has_trash(record: &Record) -> Vec<PathBuf> {
-    let made: Vec<PathBuf> = match record {
+/// Decide how a right-click changes selection: keep the full group when
+/// right-clicking an already-selected item, select a newly clicked item, or
+/// clear selection on empty space.
+fn select_for_context(selected: &mut [bool], item: Option<usize>) -> Option<usize> {
+    match item {
+        Some(i) => (!selected.get(i).copied().unwrap_or(false)).then_some(i),
+        None => {
+            selected.fill(false);
+            None
+        }
+    }
+}
+
+/// What undoing a record would move to the Trash, if any unchanged item is
+/// where there's no Trash: those need asking about first.
+fn undo_has_trash(record: &Record) -> Vec<ops::Snapshot> {
+    let made: Vec<ops::Snapshot> = match record {
         Record::Copied(v) | Record::Restored(v) | Record::Linked(v) | Record::Made(v, _) => v.clone(),
-        Record::Created(p) => vec![p.clone()],
+        Record::Created(s, _) => vec![s.clone()],
         _ => return Vec::new(),
     };
-    if made.iter().any(|p| p.symlink_metadata().is_ok() && !trash::has_trash(p)) { made } else { Vec::new() }
+    if made.iter().any(|s| s.verify().is_ok() && !trash::has_trash(&s.path)) { made } else { Vec::new() }
 }
 
 /// The folder an item's Properties call its "volume": the mount point.
@@ -760,5 +879,23 @@ mod tests {
         assert_eq!(parse_clipboard(&text), Some((true, vec![here.clone()])));
         assert_eq!(parse_clipboard(&here.display().to_string()), Some((false, vec![here])));
         assert_eq!(parse_clipboard("hello there"), None);
+    }
+
+    #[test]
+    fn copy_path_formats_single_and_multiple() {
+        let a = PathBuf::from("/home/chris/alpha.txt");
+        let b = PathBuf::from("/home/chris/beta folder");
+        assert_eq!(paths_clipboard_text(std::slice::from_ref(&a)), "/home/chris/alpha.txt");
+        assert_eq!(paths_clipboard_text(&[a, b]), "/home/chris/alpha.txt\n/home/chris/beta folder");
+    }
+
+    #[test]
+    fn right_click_preserves_existing_multi_selection() {
+        let mut sel = vec![true, false, true, true];
+        assert_eq!(select_for_context(&mut sel, Some(2)), None);
+        assert_eq!(sel, vec![true, false, true, true]);
+        assert_eq!(select_for_context(&mut sel, Some(1)), Some(1));
+        assert_eq!(select_for_context(&mut sel, None), None);
+        assert_eq!(sel, vec![false, false, false, false]);
     }
 }

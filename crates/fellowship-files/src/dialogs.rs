@@ -15,34 +15,112 @@ use crate::folder;
 use crate::ops::Answer;
 use crate::{Files, Message, menus, style};
 
+const MENU_WIDTH: f32 = 300.0;
+const SUBMENU_WIDTH: f32 = 260.0;
+
+fn menu_height(items: &[menus::Item]) -> f32 {
+    items.len() as f32 * 31.0 + items.iter().filter(|i| i.rule_before).count() as f32 * 9.0 + 12.0
+}
+
 fn menu_list(items: Vec<menus::Item>) -> Element<'static, Message> {
+    menu_list_width(items, MENU_WIDTH, None, false, None)
+}
+
+fn menu_list_width(
+    items: Vec<menus::Item>,
+    width: f32,
+    open_sub: Option<usize>,
+    track_hover: bool,
+    max_height: Option<f32>,
+) -> Element<'static, Message> {
     let mut list = column![].spacing(1);
-    for it in items {
+    for (idx, it) in items.into_iter().enumerate() {
         if it.rule_before {
             list = list.push(container(container(space()).height(1).width(Length::Fill).style(style::rule)).padding([4, 6]));
         }
+        let has_sub = !it.submenu.is_empty();
+        let is_open = has_sub && open_sub == Some(idx);
         let mark = if it.check == Some(true) { "\u{2713}" } else { "" };
         let label = if it.enabled { text(it.label).size(px(14.0)) } else { text(it.label).size(px(14.0)).style(style::muted) };
         let line = row![text(mark).size(px(14.0)).width(18), label.width(Length::Fill), text(it.shortcut).size(px(12.0)).style(style::muted)]
             .spacing(6)
             .align_y(Alignment::Center);
-        let msg = if it.enabled { it.message } else { Message::Act(Action::CloseContext) };
-        list = list.push(button(line).width(Length::Fill).padding([6, 10]).style(style::menu_item(it.enabled)).on_press(Message::Pick(Box::new(msg))));
+        let on_press = if has_sub {
+            Message::Act(Action::ContextSubmenu(Some(idx)))
+        } else if it.enabled {
+            Message::Pick(Box::new(it.message))
+        } else {
+            Message::Pick(Box::new(Message::Act(Action::CloseContext)))
+        };
+        let row_btn = button(line)
+            .width(Length::Fill)
+            .padding([6, 10])
+            .style(style::menu_item_active(it.enabled, is_open))
+            .on_press(on_press);
+        if track_hover {
+            let hover_msg = if has_sub {
+                Message::Act(Action::ContextSubmenu(Some(idx)))
+            } else {
+                Message::Act(Action::ContextSubmenu(None))
+            };
+            list = list.push(mouse_area(row_btn).on_enter(hover_msg));
+        } else {
+            list = list.push(row_btn);
+        }
     }
-    container(list).width(300).padding(6).style(style::menu).into()
+    let inner: Element<'static, Message> = match max_height {
+        Some(h) => scrollable(list).height(h).into(),
+        None => list.into(),
+    };
+    container(inner).width(width).padding(6).style(style::menu).into()
 }
 
 /// The right-click menu, where the pointer was, kept inside the window.
 pub fn context_menu(s: &Files) -> Option<Element<'_, Message>> {
     let (item, at) = s.context?;
-    let items = menus::context(s, item.is_some());
-    let height = items.len() as f32 * 31.0 + items.iter().filter(|i| i.rule_before).count() as f32 * 9.0 + 12.0;
-    let x = at.x.min(s.width - 310.0).max(0.0);
+    let mut items = menus::context(s, item.is_some());
+    let raw_main_h = menu_height(&items);
+    let max_h = (s.height - 16.0).max(80.0);
+    let main_clamp = (raw_main_h > max_h).then_some(max_h - 12.0);
+    let height = raw_main_h.min(max_h);
+    let x = at.x.min(s.width - MENU_WIDTH - 10.0).max(0.0);
     let y = at.y.min(s.height - height - 8.0).max(0.0);
+    let active_sub = s.context_submenu.filter(|&i| items.get(i).is_some_and(|it| !it.submenu.is_empty()));
+    let sub_layer = active_sub.map(|idx| {
+        let row_offset = 6.0 + idx as f32 * 31.0 + items[..=idx].iter().filter(|i| i.rule_before).count() as f32 * 9.0;
+        let sub_items = std::mem::take(&mut items[idx].submenu);
+        let raw_h = menu_height(&sub_items);
+        let clamp_h = (raw_h > max_h).then_some(max_h - 12.0);
+        let sub_h = raw_h.min(max_h);
+        let sub_x = if x + MENU_WIDTH - 4.0 + SUBMENU_WIDTH <= s.width - 8.0 {
+            x + MENU_WIDTH - 4.0
+        } else {
+            (x - SUBMENU_WIDTH + 4.0).max(4.0)
+        };
+        let sub_y = (y + row_offset - 6.0).min(s.height - sub_h - 8.0).max(4.0);
+        // Keep a placeholder so `has_sub` remains true on the parent row.
+        items[idx].submenu.push(menus::Item {
+            label: String::new(),
+            shortcut: "",
+            message: Message::Act(Action::CloseContext),
+            check: None,
+            enabled: false,
+            rule_before: false,
+            submenu: Vec::new(),
+        });
+        column![space().height(sub_y), row![space().width(sub_x), menu_list_width(sub_items, SUBMENU_WIDTH, None, false, clamp_h)]]
+    });
     let closer = mouse_area(space().width(Length::Fill).height(Length::Fill))
         .on_press(Message::Act(Action::CloseContext))
         .on_right_press(Message::Act(Action::CloseContext));
-    Some(stack![closer, column![space().height(y), row![space().width(x), menu_list(items)]]].into())
+    let mut layers = stack![
+        closer,
+        column![space().height(y), row![space().width(x), menu_list_width(items, MENU_WIDTH, active_sub, true, main_clamp)]],
+    ];
+    if let Some(sub) = sub_layer {
+        layers = layers.push(sub);
+    }
+    Some(layers.into())
 }
 
 /// The side pane's right-click menu, where the pointer was.
@@ -79,29 +157,39 @@ fn names(paths: &[std::path::PathBuf]) -> String {
     }
 }
 
-pub fn confirm(s: &Files) -> Option<Element<'_, Message>> {
-    let (title, detail, yes) = match s.confirm.as_ref()? {
-        Confirm::Delete(paths) => (
-            format!("Delete {} permanently?", names(paths)),
-            "Items deleted permanently don\u{2019}t go to the Trash, and this can\u{2019}t be undone.".to_string(),
-            "Delete",
-        ),
+fn confirm_text(c: &Confirm) -> (String, String, &'static str) {
+    match c {
+        Confirm::Delete(paths) => {
+            let count = if paths.len() == 1 { "1 item".to_string() } else { format!("{} items", paths.len()) };
+            (
+                format!("Delete {} permanently?", names(paths)),
+                format!("{count} will be deleted permanently. Items deleted permanently don\u{2019}t go to the Trash, and this can\u{2019}t be undone."),
+                "Delete",
+            )
+        }
         Confirm::NoTrash(paths) => (
             format!("{} can\u{2019}t go to the Trash. Delete permanently?", names(paths)),
             "This share has no Trash, so items deleted here are gone for good. This can\u{2019}t be undone.".to_string(),
             "Delete",
         ),
-        Confirm::UndoNoTrash(paths, what) => (
-            format!("Undo \u{201c}{what}\u{201d} by deleting {} permanently?", names(paths)),
-            "What it made is on a share with no Trash, so undoing deletes it for good; what it was made from stays as it is. This can\u{2019}t be redone.".to_string(),
-            "Delete",
-        ),
+        Confirm::UndoNoTrash(snaps, what) => {
+            let paths: Vec<std::path::PathBuf> = snaps.iter().map(|s| s.path.clone()).collect();
+            (
+                format!("Undo \u{201c}{what}\u{201d} by deleting {} permanently?", names(&paths)),
+                "What it made is on a share with no Trash, so undoing deletes it for good; what it was made from stays as it is. This can\u{2019}t be redone.".to_string(),
+                "Delete",
+            )
+        }
         Confirm::EmptyTrash(items) => (
             "Empty all items from the Trash?".to_string(),
             format!("{} will be deleted permanently. This can\u{2019}t be undone.", if items.len() == 1 { "1 item".into() } else { format!("All {} items", items.len()) }),
             "Empty Trash",
         ),
-    };
+    }
+}
+
+pub fn confirm(s: &Files) -> Option<Element<'_, Message>> {
+    let (title, detail, yes) = confirm_text(s.confirm.as_ref()?);
     let body = column![
         text(title).size(px(18.0)),
         text(detail).size(px(14.0)).style(style::muted),
@@ -567,6 +655,7 @@ pub fn drop_menu(s: &Files) -> Option<Element<'_, Message>> {
         check: None,
         enabled: true,
         rule_before: c.is_none(),
+        submenu: Vec::new(),
     };
     let items = vec![item("Move Here", Some(Choice::Move)), item("Copy Here", Some(Choice::Copy)), item("Link Here", Some(Choice::Link)), item("Cancel", None)];
     let x = ask.at.x.min(s.width - 270.0).max(0.0);
@@ -660,4 +749,25 @@ pub fn compress(s: &Files) -> Option<Element<'_, Message>> {
     }
     body = body.push(row![space().width(Length::Fill), secondary("Cancel", Message::Act(Action::CompressCancel)), primary("Create", Message::Act(Action::CompressCreate))].spacing(10));
     Some(modal(body.into(), 480.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn delete_confirmation_reports_item_count() {
+        let (title1, detail1, _) = confirm_text(&Confirm::Delete(vec![PathBuf::from("/tmp/a.txt")]));
+        assert!(title1.contains("a.txt"), "{title1}");
+        assert!(detail1.contains("1 item"), "{detail1}");
+
+        let (title3, detail3, _) = confirm_text(&Confirm::Delete(vec![
+            PathBuf::from("/tmp/a.txt"),
+            PathBuf::from("/tmp/b.txt"),
+            PathBuf::from("/tmp/c.txt"),
+        ]));
+        assert!(title3.contains("3 items"), "{title3}");
+        assert!(detail3.contains("3 items"), "{detail3}");
+    }
 }
