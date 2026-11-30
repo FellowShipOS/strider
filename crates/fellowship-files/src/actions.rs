@@ -681,6 +681,9 @@ impl Files {
             }
             Action::Perm(edit) => self.perm(edit),
             Action::OpenWith(app) => {
+                if let Some(first) = self.selected_paths().first() {
+                    self.note_view(first);
+                }
                 let uris: Vec<String> = self.selected_paths().iter().map(|p| apps::uri(p)).collect();
                 if !uris.is_empty() {
                     self.notice(format!("Opening {}\u{2026}", if uris.len() == 1 { "it".to_string() } else { format!("{} items", uris.len()) }));
@@ -724,6 +727,9 @@ impl Files {
                         self.notice(e);
                     }
                     self.apps.clear();
+                }
+                if let Some(first) = c.paths.first() {
+                    self.note_view(first);
                 }
                 let uris = c.paths.iter().map(|p| apps::uri(p)).collect();
                 self.gio.send(crate::gvfs::Command::Launch { app, uris });

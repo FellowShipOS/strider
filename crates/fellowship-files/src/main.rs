@@ -615,9 +615,19 @@ impl Files {
             self.notice(format!("Opening \u{201c}{}\u{201d}…", entry.name));
             return Task::none();
         }
+        self.note_view(&entry.path);
         open_with_default(&entry.path);
         self.notice(format!("Opening \u{201c}{}\u{201d}…", entry.name));
         Task::none()
+    }
+
+    /// Before a file opens: note the files shown, in order, so Westlight
+    /// goes through the pictures as they are here (the `strider-view` crate).
+    pub fn note_view(&self, opened: &Path) {
+        let shown: Vec<PathBuf> = self.visible.iter().filter(|e| !e.is_dir).map(|e| e.path.clone()).collect();
+        if let Err(e) = strider_view::write(opened, &shown) {
+            tracing::debug!("couldn't note the view for Westlight: {e}");
+        }
     }
 
     fn submit_location(&mut self) -> Task<Message> {
