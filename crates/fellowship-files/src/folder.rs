@@ -156,43 +156,9 @@ pub fn sort(entries: &mut [Entry], key: SortKey, reverse: bool, db: &Database) {
     });
 }
 
-/// "file2" before "file10", case ignored, a leading dot ignored.
-pub fn natural(a: &str, b: &str) -> std::cmp::Ordering {
-    let key = |s: &str| s.trim_start_matches('.').to_lowercase();
-    let (a, b) = (key(a), key(b));
-    let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
-    loop {
-        match (x.peek().copied(), y.peek().copied()) {
-            (None, None) => return std::cmp::Ordering::Equal,
-            (None, _) => return std::cmp::Ordering::Less,
-            (_, None) => return std::cmp::Ordering::Greater,
-            (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
-                let mut n = String::new();
-                while let Some(c) = x.peek().copied().filter(char::is_ascii_digit) {
-                    n.push(c);
-                    x.next();
-                }
-                let mut m = String::new();
-                while let Some(d) = y.peek().copied().filter(char::is_ascii_digit) {
-                    m.push(d);
-                    y.next();
-                }
-                let (n, m) = (n.trim_start_matches('0'), m.trim_start_matches('0'));
-                let ord = n.len().cmp(&m.len()).then_with(|| n.cmp(m));
-                if ord != std::cmp::Ordering::Equal {
-                    return ord;
-                }
-            }
-            (Some(c), Some(d)) => {
-                if c != d {
-                    return c.cmp(&d);
-                }
-                x.next();
-                y.next();
-            }
-        }
-    }
-}
+/// "file2" before "file10", case ignored, a leading dot ignored; shared with
+/// Westlight through the `natural-order` crate.
+pub use natural_order::natural;
 
 /// "2.3 KB", "40.2 GB": decimal units, as GNOME 2.2x showed them.
 pub fn size_text(bytes: u64) -> String {
