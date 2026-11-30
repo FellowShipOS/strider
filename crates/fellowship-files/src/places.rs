@@ -172,22 +172,84 @@ pub fn trash_files() -> PathBuf {
         .join("Trash/files")
 }
 
+/// A template file or folder discovered in the configured XDG Templates dir.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Template {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+/// Parse `user-dirs.dirs` lines of the form `XDG_<KEY>_DIR="..."`.
+fn parse_user_dirs(text: &str, home: &Path) -> Vec<(String, PathBuf)> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                return None;
+            }
+            let (key, value) = line.split_once('=')?;
+            let key = key.trim().strip_prefix("XDG_")?.strip_suffix("_DIR")?.to_string();
+            let value = value.trim().trim_matches('"');
+            let path = if let Some(rest) = value.strip_prefix("$HOME").or_else(|| value.strip_prefix("${HOME}")) {
+                let rest = rest.trim_start_matches('/');
+                if rest.is_empty() { home.to_path_buf() } else { home.join(rest) }
+            } else {
+                PathBuf::from(value)
+            };
+            Some((key, path))
+        })
+        .collect()
+}
+
 /// `XDG_DESKTOP_DIR="$HOME/Desktop"` lines, in the file's order.
 fn user_dirs() -> Vec<(String, PathBuf)> {
     let Ok(text) = std::fs::read_to_string(config_home().join("user-dirs.dirs")) else { return Vec::new() };
     let home = home();
-    text.lines()
-        .filter_map(|line| {
-            let (key, value) = line.trim().split_once('=')?;
-            let key = key.strip_prefix("XDG_")?.strip_suffix("_DIR")?.to_string();
-            let value = value.trim().trim_matches('"');
-            let path = match value.strip_prefix("$HOME") {
-                Some(rest) => home.join(rest.trim_start_matches('/')),
-                None => PathBuf::from(value),
-            };
-            (path != home).then_some((key, path))
-        })
-        .collect()
+    parse_user_dirs(&text, &home).into_iter().filter(|(_, p)| *p != home).collect()
+}
+
+/// The configured XDG Templates directory, or `~/Templates` when unconfigured.
+/// If `XDG_TEMPLATES_DIR` is explicitly set to `$HOME`, Templates are disabled
+/// per the xdg-user-dirs specification.
+pub fn templates_dir() -> Option<PathBuf> {
+    templates_dir_in(&config_home(), &home())
+}
+
+fn templates_dir_in(config: &Path, home: &Path) -> Option<PathBuf> {
+    if let Ok(text) = std::fs::read_to_string(config.join("user-dirs.dirs")) {
+        if let Some((_, path)) = parse_user_dirs(&text, home).into_iter().rev().find(|(k, _)| k == "TEMPLATES") {
+            return (path != home && path.is_dir()).then_some(path);
+        }
+    }
+    let fallback = home.join("Templates");
+    fallback.is_dir().then_some(fallback)
+}
+
+/// Templates in the configured XDG Templates directory, sorted by name.
+pub fn templates() -> Vec<Template> {
+    match templates_dir() {
+        Some(dir) => templates_in(&dir),
+        None => Vec::new(),
+    }
+}
+
+fn templates_in(dir: &Path) -> Vec<Template> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || name.ends_with('~') {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::metadata(&path) else { continue };
+        if !meta.is_file() && !meta.is_dir() {
+            continue;
+        }
+        out.push(Template { name, path });
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.name.cmp(&b.name)));
+    out
 }
 
 fn dir_icon(key: &str) -> &'static str {
@@ -285,5 +347,41 @@ mod tests {
         assert_eq!(g("/run/user/1000/gvfs/sftp:host=box,port=2222,user=chris/home"), Some("sftp://chris@box:2222/home/".into()));
         assert_eq!(g("/run/user/1000/gvfs/dav:host=cloud,ssl=true,prefix=%2Fremote.php"), Some("davs://cloud/remote.php/".into()));
         assert_eq!(g("/home/chris"), None);
+    }
+
+    #[test]
+    fn xdg_templates_dir_and_listing() {
+        use super::*;
+        let root = std::env::temp_dir().join(format!("strider-places-tpl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let cfg = home.join(".config");
+        let default_tpl = home.join("Templates");
+        let custom_tpl = home.join("CustomTemplates");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&default_tpl).unwrap();
+        std::fs::create_dir_all(&custom_tpl).unwrap();
+
+        // Fallback to ~/Templates when user-dirs.dirs doesn't configure it.
+        assert_eq!(templates_dir_in(&cfg, &home), Some(default_tpl.clone()));
+
+        // Configured XDG_TEMPLATES_DIR overrides fallback.
+        std::fs::write(cfg.join("user-dirs.dirs"), "# comment\nXDG_TEMPLATES_DIR=\"$HOME/CustomTemplates\"\n").unwrap();
+        assert_eq!(templates_dir_in(&cfg, &home), Some(custom_tpl.clone()));
+
+        // Explicitly disabled ($HOME) returns None even if ~/Templates exists.
+        std::fs::write(cfg.join("user-dirs.dirs"), "XDG_TEMPLATES_DIR=\"$HOME/\"\n").unwrap();
+        assert_eq!(templates_dir_in(&cfg, &home), None);
+
+        // Listing skips hidden files, backups, and broken symlinks, and sorts by name.
+        std::fs::write(custom_tpl.join("README.md"), "# Title\n").unwrap();
+        std::fs::write(custom_tpl.join("letter.odt"), "odt").unwrap();
+        std::fs::write(custom_tpl.join(".hidden"), "x").unwrap();
+        std::fs::write(custom_tpl.join("draft.txt~"), "x").unwrap();
+        let _ = std::os::unix::fs::symlink(custom_tpl.join("missing"), custom_tpl.join("broken"));
+        let names: Vec<String> = templates_in(&custom_tpl).into_iter().map(|t| t.name).collect();
+        assert_eq!(names, vec!["letter.odt", "README.md"]);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

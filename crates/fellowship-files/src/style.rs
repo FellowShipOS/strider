@@ -71,10 +71,14 @@ pub fn menu(_: &Theme) -> container::Style {
 }
 
 pub fn menu_item(enabled: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    menu_item_active(enabled, false)
+}
+
+pub fn menu_item_active(enabled: bool, active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let p = colours();
         let mut s = flat(if enabled { c(p.text) } else { c(p.muted) });
-        if enabled && matches!(status, button::Status::Hovered | button::Status::Pressed) {
+        if enabled && (active || matches!(status, button::Status::Hovered | button::Status::Pressed)) {
             s.background = Some(Background::Color(mix(c(p.raised), c(p.accent), 0.3)));
         }
         s

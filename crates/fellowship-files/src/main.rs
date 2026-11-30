@@ -80,6 +80,7 @@ pub enum Message {
     ZoomOut,
     ZoomNormal,
     SortBy(SortKey),
+    SetSort(SortKey),
     ToggleReverse,
     ToggleHidden,
     ToggleSidePane,
@@ -175,6 +176,8 @@ pub struct Files {
     pub confirm: Option<actions::Confirm>,
     pub renaming: Option<(PathBuf, String)>,
     pub context: Option<(Option<usize>, iced::Point)>,
+    pub context_submenu: Option<usize>,
+    pub templates: Vec<places::Template>,
     pub cursor: iced::Point,
     pub properties: Option<actions::Properties>,
     pub drag: Option<dnd::Drag>,
@@ -311,6 +314,8 @@ impl Files {
             confirm: None,
             renaming: None,
             context: None,
+            context_submenu: None,
+            templates: Vec::new(),
             cursor: iced::Point::ORIGIN,
             properties: None,
             drag: None,
@@ -677,6 +682,7 @@ impl Files {
         }
         if (self.context.is_some() || self.place_menu.is_some()) && key != Key::Named(Named::Escape) {
             self.context = None;
+            self.context_submenu = None;
             self.place_menu = None;
         }
         let n = self.visible.len();
@@ -963,6 +969,10 @@ impl Files {
                 });
                 Task::none()
             }
+            Message::SetSort(key) => {
+                self.set_folder_prefs(|f| f.sort = key);
+                Task::none()
+            }
             Message::ToggleReverse => {
                 self.set_folder_prefs(|f| f.reverse = !f.reverse);
                 Task::none()
@@ -1010,6 +1020,7 @@ impl Files {
             Message::Pick(inner) => {
                 self.menu = None;
                 self.context = None;
+                self.context_submenu = None;
                 self.place_menu = None;
                 self.place_props = None;
                 self.update(*inner)

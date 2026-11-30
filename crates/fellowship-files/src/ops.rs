@@ -7,32 +7,174 @@
 //! how to reverse itself; reversing it leaves the record that redoes it. So
 //! undo and redo are the same machinery run in opposite directions.
 
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::trash::{self, Trashed};
 
+/// Files up to this size get an MD5 content fingerprint for safe Undo.
+const MAX_HASH_BYTES: u64 = 64 * 1024 * 1024;
+/// Recursive directory snapshots cap at this many entries.
+const MAX_DIR_ENTRIES: usize = 4096;
+
+/// A fingerprint of an item Strider created, verified before Undo removes it
+/// so Undo never deletes or trashes a file the user has edited or replaced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    pub path: PathBuf,
+    pub dev: u64,
+    pub ino: u64,
+    pub kind: SnapshotKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnapshotKind {
+    File { size: u64, mtime_sec: i64, mtime_nsec: i64, digest: Option<[u8; 16]> },
+    Symlink { target: PathBuf },
+    Dir { mtime_sec: i64, mtime_nsec: i64, entries: Option<Vec<(String, Snapshot)>> },
+}
+
+impl Snapshot {
+    pub fn capture(path: &Path) -> Result<Self, String> {
+        let mut budget = MAX_DIR_ENTRIES;
+        Self::capture_budget(path, &mut budget)
+    }
+
+    fn capture_budget(path: &Path, budget: &mut usize) -> Result<Self, String> {
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|e| format!("Couldn't inspect \u{201c}{}\u{201d}: {e}", name_of(path)))?;
+        let dev = meta.dev();
+        let ino = meta.ino();
+        let kind = if meta.file_type().is_symlink() {
+            let target = std::fs::read_link(path)
+                .map_err(|e| format!("Couldn't read link \u{201c}{}\u{201d}: {e}", name_of(path)))?;
+            SnapshotKind::Symlink { target }
+        } else if meta.file_type().is_dir() {
+            let entries = Self::capture_dir_entries(path, budget);
+            SnapshotKind::Dir { mtime_sec: meta.mtime(), mtime_nsec: meta.mtime_nsec(), entries }
+        } else {
+            let size = meta.len();
+            let digest = if size <= MAX_HASH_BYTES { crate::md5::file(path).ok() } else { None };
+            SnapshotKind::File { size, mtime_sec: meta.mtime(), mtime_nsec: meta.mtime_nsec(), digest }
+        };
+        Ok(Self { path: path.to_path_buf(), dev, ino, kind })
+    }
+
+    fn capture_dir_entries(dir: &Path, budget: &mut usize) -> Option<Vec<(String, Snapshot)>> {
+        let rd = std::fs::read_dir(dir).ok()?;
+        let mut children: Vec<(String, PathBuf)> = Vec::new();
+        for entry in rd {
+            let entry = entry.ok()?;
+            if *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
+            children.push((entry.file_name().to_string_lossy().into_owned(), entry.path()));
+        }
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut out = Vec::with_capacity(children.len());
+        for (name, child) in children {
+            let snap = Self::capture_budget(&child, budget).ok()?;
+            out.push((name, snap));
+        }
+        Some(out)
+    }
+
+    /// Check that the item on disk is still the exact item Strider created.
+    pub fn verify(&self) -> Result<(), String> {
+        let label = name_of(&self.path);
+        let meta = match std::fs::symlink_metadata(&self.path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!("\u{201c}{label}\u{201d} is no longer there, so Undo left it alone."));
+            }
+            Err(e) => return Err(format!("Couldn't check \u{201c}{label}\u{201d}: {e}")),
+        };
+        if meta.dev() != self.dev || meta.ino() != self.ino {
+            return Err(format!("\u{201c}{label}\u{201d} was replaced since Strider created it, so Undo left it alone."));
+        }
+        match &self.kind {
+            SnapshotKind::File { size, mtime_sec, mtime_nsec, digest } => {
+                if !meta.file_type().is_file()
+                    || meta.len() != *size
+                    || meta.mtime() != *mtime_sec
+                    || meta.mtime_nsec() != *mtime_nsec
+                {
+                    return Err(format!("\u{201c}{label}\u{201d} was edited since Strider created it, so Undo left it alone."));
+                }
+                if let Some(expected) = digest {
+                    let actual = crate::md5::file(&self.path)
+                        .map_err(|e| format!("Couldn't check \u{201c}{label}\u{201d}: {e}"))?;
+                    if actual != *expected {
+                        return Err(format!("\u{201c}{label}\u{201d} was edited since Strider created it, so Undo left it alone."));
+                    }
+                }
+                Ok(())
+            }
+            SnapshotKind::Symlink { target } => {
+                if !meta.file_type().is_symlink() || std::fs::read_link(&self.path).ok().as_ref() != Some(target) {
+                    return Err(format!("\u{201c}{label}\u{201d} was changed since Strider created it, so Undo left it alone."));
+                }
+                Ok(())
+            }
+            SnapshotKind::Dir { mtime_sec, mtime_nsec, entries } => {
+                if !meta.file_type().is_dir() {
+                    return Err(format!("\u{201c}{label}\u{201d} was replaced since Strider created it, so Undo left it alone."));
+                }
+                match entries {
+                    Some(expected) => {
+                        let rd = std::fs::read_dir(&self.path)
+                            .map_err(|e| format!("Couldn't check \u{201c}{label}\u{201d}: {e}"))?;
+                        let mut names: Vec<String> = Vec::new();
+                        for entry in rd {
+                            let entry = entry.map_err(|e| format!("Couldn't check \u{201c}{label}\u{201d}: {e}"))?;
+                            names.push(entry.file_name().to_string_lossy().into_owned());
+                        }
+                        names.sort();
+                        if names.len() != expected.len() || names.iter().zip(expected).any(|(a, (b, _))| a != b) {
+                            return Err(format!("\u{201c}{label}\u{201d} has changed since Strider created it, so Undo left it alone."));
+                        }
+                        for (_, child) in expected {
+                            if child.verify().is_err() {
+                                return Err(format!("\u{201c}{label}\u{201d} has changed since Strider created it, so Undo left it alone."));
+                            }
+                        }
+                        Ok(())
+                    }
+                    None => {
+                        if meta.mtime() != *mtime_sec || meta.mtime_nsec() != *mtime_nsec {
+                            return Err(format!("\u{201c}{label}\u{201d} has changed since Strider created it, so Undo left it alone."));
+                        }
+                        Ok(())
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// What happened, in a form that can be reversed.
 #[derive(Debug, Clone)]
 pub enum Record {
     /// Items moved or renamed: (from, to).
     Moved(Vec<(PathBuf, PathBuf)>),
-    /// Copies made, which undo moves to the Trash.
-    Copied(Vec<PathBuf>),
-    /// A folder made, which undo moves to the Trash.
-    Created(PathBuf),
+    /// Copies made, which undo moves to the Trash if unchanged.
+    Copied(Vec<Snapshot>),
+    /// A folder or file created, which undo moves to the Trash if unchanged.
+    Created(Snapshot, &'static str),
     /// Items moved to the Trash.
     Trashed(Vec<Trashed>),
-    /// Items restored from the Trash, which undo trashes again.
-    Restored(Vec<PathBuf>),
-    /// Links made by a drop, which undo moves to the Trash.
-    Linked(Vec<PathBuf>),
+    /// Items restored from the Trash, which undo trashes again if unchanged.
+    Restored(Vec<Snapshot>),
+    /// Links made, which undo moves to the Trash if unchanged.
+    Linked(Vec<Snapshot>),
     /// Permissions and groups changed: each item's before and after.
     Permissions(Vec<crate::perms::Change>),
-    /// Things an operation made (an extracted folder, an archive), which
-    /// undo moves to the Trash; and what made them ("Extract").
-    Made(Vec<PathBuf>, &'static str),
+    /// Things an operation made (a duplicate, extracted folder, archive), which
+    /// undo moves to the Trash if unchanged; and what made them ("Duplicate", "Extract").
+    Made(Vec<Snapshot>, &'static str),
     /// The bookmarks list before and after a change, and what it was
     /// ("Add Bookmark").
     Bookmarks { before: Vec<crate::bookmarks::Bookmark>, after: Vec<crate::bookmarks::Bookmark>, what: &'static str },
@@ -45,7 +187,7 @@ impl Record {
             Record::Moved(v) if v.len() == 1 && v[0].0.parent() == v[0].1.parent() => "Rename",
             Record::Moved(_) => "Move",
             Record::Copied(_) => "Copy",
-            Record::Created(_) => "Create Folder",
+            Record::Created(_, what) => what,
             Record::Trashed(_) => "Move to Trash",
             Record::Restored(_) => "Restore",
             Record::Linked(_) => "Make Link",
@@ -59,10 +201,14 @@ impl Record {
 #[derive(Debug, Clone)]
 pub enum Job {
     Copy { sources: Vec<PathBuf>, dest: PathBuf },
+    /// Duplicate each item beside itself with a free "(copy)" name.
+    Duplicate(Vec<PathBuf>),
     Move { sources: Vec<PathBuf>, dest: PathBuf },
     Trash(Vec<PathBuf>),
     Restore(Vec<PathBuf>),
     Delete(Vec<PathBuf>),
+    /// Delete only items that still match the snapshot Strider created (UndoNoTrash).
+    DeleteVerified(Vec<Snapshot>),
     /// Reverse a record: undo or redo.
     Reverse(Record),
     /// A folder's permissions passed on to everything inside it.
@@ -76,10 +222,12 @@ impl Job {
     pub fn title(&self) -> String {
         match self {
             Job::Copy { sources, .. } => format!("Copying {}", count(sources.len())),
+            Job::Duplicate(sources) => format!("Duplicating {}", count(sources.len())),
             Job::Move { sources, .. } => format!("Moving {}", count(sources.len())),
             Job::Trash(v) => format!("Moving {} to the Trash", count(v.len())),
             Job::Restore(v) => format!("Restoring {}", count(v.len())),
             Job::Delete(v) => format!("Deleting {}", count(v.len())),
+            Job::DeleteVerified(v) => format!("Deleting {}", count(v.len())),
             Job::Reverse(r) => format!("Undoing {}", r.label()),
             Job::Enclosed { .. } => "Changing permissions".into(),
             Job::Extract(v) => format!("Extracting {}", count(v.len())),
@@ -257,16 +405,40 @@ impl Worker {
                         continue;
                     }
                     // Into the folder it's already in: a "(copy)".
+                    let is_dir = src.symlink_metadata().map(|m| m.is_dir()).unwrap_or(false);
                     let target = if src.parent() == Some(dest.as_path()) {
-                        free_copy_name(&dest, &name_of(&src), src.is_dir())
+                        free_copy_name(&dest, &name_of(&src), is_dir)
                     } else {
                         dest.join(name_of(&src))
                     };
                     if let Some(t) = self.place(&src, &target, false) {
-                        made.push(t);
+                        if let Ok(snap) = Snapshot::capture(&t) {
+                            made.push(snap);
+                        }
                     }
                 }
                 (!made.is_empty()).then_some(Record::Copied(made))
+            }
+            Job::Duplicate(sources) => {
+                self.total = sources.iter().map(|s| weight(s)).sum();
+                let mut made = Vec::new();
+                for src in sources {
+                    if self.cancelled() {
+                        break;
+                    }
+                    let Some(dest) = src.parent().map(Path::to_path_buf) else {
+                        self.errors.push(format!("Couldn't duplicate \u{201c}{}\u{201d}.", name_of(&src)));
+                        continue;
+                    };
+                    let is_dir = src.symlink_metadata().map(|m| m.is_dir()).unwrap_or(false);
+                    let target = free_copy_name(&dest, &name_of(&src), is_dir);
+                    if let Some(t) = self.place(&src, &target, false) {
+                        if let Ok(snap) = Snapshot::capture(&t) {
+                            made.push(snap);
+                        }
+                    }
+                }
+                (!made.is_empty()).then_some(Record::Made(made, "Duplicate"))
             }
             Job::Move { sources, dest } => {
                 self.total = sources.len() as u64;
@@ -312,7 +484,11 @@ impl Worker {
                 for f in files {
                     match trash::record(&f) {
                         Some(item) => match trash::restore(&item) {
-                            Ok(p) => back.push(p),
+                            Ok(p) => {
+                                if let Ok(snap) = Snapshot::capture(&p) {
+                                    back.push(snap);
+                                }
+                            }
                             Err(e) => self.errors.push(e),
                         },
                         None => self.errors.push(format!("\u{201c}{}\u{201d} has no record of where it came from.", name_of(&f))),
@@ -338,6 +514,25 @@ impl Worker {
                 // Deleting for good can't be undone; the confirmation says so.
                 None
             }
+            Job::DeleteVerified(snaps) => {
+                self.total = snaps.len() as u64;
+                for snap in snaps {
+                    if self.cancelled() {
+                        break;
+                    }
+                    self.report(&name_of(&snap.path), false);
+                    match snap.verify() {
+                        Ok(()) => {
+                            if let Err(e) = trash::delete(&snap.path) {
+                                self.errors.push(e);
+                            }
+                        }
+                        Err(e) => self.errors.push(e),
+                    }
+                    self.done += 1;
+                }
+                None
+            }
             Job::Reverse(record) => self.reverse(record),
             Job::Extract(archives) => {
                 self.total = archives.len() as u64;
@@ -349,7 +544,11 @@ impl Worker {
                     self.report(&name_of(&a), true);
                     let dest = a.parent().unwrap_or(Path::new("/")).to_path_buf();
                     match crate::archive::extract(&a, &dest, &self.cancel) {
-                        Ok(p) => made.push(p),
+                        Ok(p) => {
+                            if let Ok(snap) = Snapshot::capture(&p) {
+                                made.push(snap);
+                            }
+                        }
                         Err(e) if !e.is_empty() => self.errors.push(e),
                         Err(_) => {}
                     }
@@ -363,7 +562,7 @@ impl Worker {
                 match crate::archive::compress(&sources, &target, format, &self.cancel) {
                     Ok(p) => {
                         self.done = 1;
-                        Some(Record::Made(vec![p], "Compress"))
+                        Snapshot::capture(&p).ok().map(|s| Record::Made(vec![s], "Compress"))
                     }
                     Err(e) => {
                         if !e.is_empty() {
@@ -382,6 +581,27 @@ impl Worker {
         }
     }
 
+    /// Trash only items that still match the snapshot Strider created.
+    fn trash_verified(&mut self, snaps: Vec<Snapshot>) -> Option<Record> {
+        self.total = snaps.len() as u64;
+        let mut items = Vec::new();
+        for snap in snaps {
+            if self.cancelled() {
+                break;
+            }
+            self.report(&name_of(&snap.path), false);
+            match snap.verify() {
+                Ok(()) => match trash::trash(&snap.path) {
+                    Ok(t) => items.push(t),
+                    Err(e) => self.errors.push(e),
+                },
+                Err(e) => self.errors.push(e),
+            }
+            self.done += 1;
+        }
+        (!items.is_empty()).then_some(Record::Trashed(items))
+    }
+
     fn reverse(&mut self, record: Record) -> Option<Record> {
         match record {
             Record::Moved(pairs) => {
@@ -398,19 +618,23 @@ impl Worker {
                 }
                 (!back.is_empty()).then_some(Record::Moved(back))
             }
-            Record::Copied(made) => self.run(Job::Trash(made)),
-            Record::Created(dir) => self.run(Job::Trash(vec![dir])),
+            Record::Copied(made) => self.trash_verified(made),
+            Record::Created(item, _) => self.trash_verified(vec![item]),
             Record::Trashed(items) => {
                 let mut back = Vec::new();
                 for item in items {
                     match trash::restore(&item) {
-                        Ok(p) => back.push(p),
+                        Ok(p) => {
+                            if let Ok(snap) = Snapshot::capture(&p) {
+                                back.push(snap);
+                            }
+                        }
                         Err(e) => self.errors.push(e),
                     }
                 }
                 (!back.is_empty()).then_some(Record::Restored(back))
             }
-            Record::Restored(paths) | Record::Linked(paths) | Record::Made(paths, _) => self.run(Job::Trash(paths)),
+            Record::Restored(snaps) | Record::Linked(snaps) | Record::Made(snaps, _) => self.trash_verified(snaps),
             Record::Permissions(changes) => {
                 let (back, errors) = crate::perms::reverse(changes);
                 self.errors.extend(errors);
@@ -667,18 +891,35 @@ fn move_one(from: &Path, to: &Path) -> Result<(), String> {
 
 /// Make links to `sources` in `dest` (a drop's "Link Here").
 pub fn link(sources: &[PathBuf], dest: &Path) -> (Option<Record>, Vec<String>) {
+    link_into(sources, Some(dest))
+}
+
+/// Make links to `sources` beside each source (context menu "Make Link").
+pub fn link_in_place(sources: &[PathBuf]) -> (Option<Record>, Vec<String>) {
+    link_into(sources, None)
+}
+
+fn link_into(sources: &[PathBuf], dest: Option<&Path>) -> (Option<Record>, Vec<String>) {
     let mut made = Vec::new();
     let mut errors = Vec::new();
     for src in sources {
         let name = name_of(src);
-        let mut target = dest.join(format!("Link to {name}"));
+        let Some(dir) = dest.or_else(|| src.parent()) else {
+            errors.push(format!("Couldn't make a link to \u{201c}{name}\u{201d}."));
+            continue;
+        };
+        let mut target = dir.join(format!("Link to {name}"));
         let mut n = 2;
         while target.symlink_metadata().is_ok() {
-            target = dest.join(format!("Link to {name} ({n})"));
+            target = dir.join(format!("Link to {name} ({n})"));
             n += 1;
         }
         match std::os::unix::fs::symlink(src, &target) {
-            Ok(()) => made.push(target),
+            Ok(()) => {
+                if let Ok(snap) = Snapshot::capture(&target) {
+                    made.push(snap);
+                }
+            }
             Err(e) => errors.push(format!("Couldn't make a link to \u{201c}{name}\u{201d}: {e}")),
         }
     }
@@ -700,7 +941,6 @@ pub fn rename(from: &Path, new_name: &str) -> Result<Record, String> {
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
     match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
         (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
         _ => false,
@@ -713,12 +953,87 @@ pub fn new_folder(dir: &Path) -> Result<(PathBuf, Record), String> {
         let name = if n == 1 { "untitled folder".to_string() } else { format!("untitled folder {n}") };
         let path = dir.join(&name);
         match std::fs::create_dir(&path) {
-            Ok(()) => return Ok((path.clone(), Record::Created(path))),
+            Ok(()) => {
+                let snap = Snapshot::capture(&path)?;
+                return Ok((path, Record::Created(snap, "Create Folder")));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("Couldn't make a folder here: {e}")),
         }
     }
     Err("Couldn't find a free name for a new folder.".into())
+}
+
+/// Make a new empty file ("untitled document", "untitled document 2", or with an extension like `.txt`).
+pub fn new_file(dir: &Path, stem: &str, ext: &str) -> Result<(PathBuf, Record), String> {
+    for n in 1..1000 {
+        let name = if n == 1 { format!("{stem}{ext}") } else { format!("{stem} {n}{ext}") };
+        let path = dir.join(&name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(_) => {
+                let snap = Snapshot::capture(&path)?;
+                return Ok((path, Record::Created(snap, "Create File")));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Couldn't make a file here: {e}")),
+        }
+    }
+    Err("Couldn't find a free name for a new file.".into())
+}
+
+/// Create a new file or folder in `dir` by copying `template` from the XDG Templates directory.
+pub fn new_from_template(dir: &Path, template: &Path) -> Result<(PathBuf, Record), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::metadata(template)
+        .map_err(|e| format!("Couldn't read template \u{201c}{}\u{201d}: {e}", name_of(template)))?;
+    let is_dir = meta.is_dir();
+    let tpl_name = name_of(template);
+    let (stem, ext) = match tpl_name.rfind('.') {
+        Some(dot) if !is_dir && dot > 0 => (&tpl_name[..dot], &tpl_name[dot..]),
+        _ => (tpl_name.as_str(), ""),
+    };
+    for n in 1..1000 {
+        let name = if n == 1 { format!("{stem}{ext}") } else { format!("{stem} {n}{ext}") };
+        let path = dir.join(&name);
+        if is_dir {
+            match std::fs::create_dir(&path) {
+                Ok(()) => {
+                    let (tx, _rx) = iced::futures::channel::mpsc::unbounded();
+                    let mut w = Worker { id: 0, tx, cancel: Arc::new(AtomicBool::new(false)), errors: Vec::new(), done: 0, total: 0, apply_all: None, last_report: std::time::Instant::now() };
+                    let src_dir = std::fs::canonicalize(template).unwrap_or_else(|_| template.to_path_buf());
+                    let out = w.copy_tree(&src_dir, &path, false);
+                    if !out.complete() {
+                        let _ = std::fs::remove_dir_all(&path);
+                        return Err(w.errors.join(" "));
+                    }
+                    let snap = Snapshot::capture(&path)?;
+                    return Ok((path, Record::Created(snap, "Create File")));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("Couldn't create from template \u{201c}{tpl_name}\u{201d}: {e}")),
+            }
+        } else {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut to) => {
+                    let copied = std::fs::File::open(template).and_then(|mut from| std::io::copy(&mut from, &mut to));
+                    if let Err(e) = copied {
+                        drop(to);
+                        let _ = std::fs::remove_file(&path);
+                        return Err(format!("Couldn't create from template \u{201c}{tpl_name}\u{201d}: {e}"));
+                    }
+                    // Keep template mode (e.g. +x on script templates) and ensure owner-writable.
+                    let mode = meta.permissions().mode() | 0o200;
+                    let _ = to.set_permissions(std::fs::Permissions::from_mode(mode));
+                    drop(to);
+                    let snap = Snapshot::capture(&path)?;
+                    return Ok((path, Record::Created(snap, "Create File")));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("Couldn't create from template \u{201c}{tpl_name}\u{201d}: {e}")),
+            }
+        }
+    }
+    Err(format!("Couldn't find a free name for \u{201c}{tpl_name}\u{201d}."))
 }
 
 #[cfg(test)]
@@ -891,5 +1206,122 @@ mod tests {
         drain(&mut rx);
         assert!(d.join("a/sub/f.txt").exists() && !d.join("a/sub/g.txt").exists());
         std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn new_file_template_duplicate_link_and_safe_undo() {
+        use std::os::unix::fs::PermissionsExt;
+        let _turn = crate::trash::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = std::env::temp_dir().join(format!("strider-ops-safe-undo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let work = d.join("work");
+        let tpl = d.join("templates");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&tpl).unwrap();
+        unsafe { std::env::set_var("XDG_DATA_HOME", d.join("data")) };
+
+        // 1. Create empty file & text file: untouched undo trashes; edited file is preserved.
+        let (empty, rec_empty) = new_file(&work, "untitled document", "").unwrap();
+        assert_eq!(empty.file_name().unwrap(), "untitled document");
+        let (_r, mut rx) = start(20, Job::Reverse(rec_empty));
+        let (redo_empty, errs) = drain(&mut rx);
+        assert!(errs.is_empty(), "{errs:?}");
+        assert!(!empty.exists());
+        // Redo restores it; then user edits it -> Undo must NOT delete user's edit.
+        let (_r, mut rx) = start(21, Job::Reverse(redo_empty.unwrap()));
+        let (undo_again, errs) = drain(&mut rx);
+        assert!(errs.is_empty(), "{errs:?}");
+        assert!(empty.exists());
+        std::fs::write(&empty, "important notes").unwrap();
+        let (_r, mut rx) = start(22, Job::Reverse(undo_again.unwrap()));
+        let (redo_none, errs) = drain(&mut rx);
+        assert!(redo_none.is_none());
+        assert!(!errs.is_empty(), "expected safe-undo refusal error");
+        assert_eq!(std::fs::read_to_string(&empty).unwrap(), "important notes");
+
+        // 2. Replacing a newly created file with an identical-content new inode must refuse Undo.
+        let (txt, rec_txt) = new_file(&work, "untitled document", ".txt").unwrap();
+        assert_eq!(txt.file_name().unwrap(), "untitled document.txt");
+        let _ = std::fs::remove_file(&txt);
+        std::fs::write(&txt, "").unwrap();
+        let (_r, mut rx) = start(23, Job::Reverse(rec_txt));
+        let (redo_none, errs) = drain(&mut rx);
+        assert!(redo_none.is_none());
+        assert!(!errs.is_empty(), "expected inode-replacement refusal error");
+        assert!(txt.exists());
+
+        // 3. Create from template (with +x script), copy content, preserve edited file on Undo.
+        let script_tpl = tpl.join("tool.sh");
+        std::fs::write(&script_tpl, "#!/bin/sh\necho hi\n").unwrap();
+        std::fs::set_permissions(&script_tpl, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let (created_script, rec_tpl) = new_from_template(&work, &script_tpl).unwrap();
+        assert_eq!(created_script.file_name().unwrap(), "tool.sh");
+        assert_eq!(std::fs::read_to_string(&created_script).unwrap(), "#!/bin/sh\necho hi\n");
+        let mode = std::fs::metadata(&created_script).unwrap().permissions().mode();
+        assert_ne!(mode & 0o100, 0, "template execute bit should be preserved");
+        assert_ne!(mode & 0o200, 0, "created template file should be owner-writable");
+        // Second creation from same template gets a free name.
+        let (created_script2, rec_tpl2) = new_from_template(&work, &script_tpl).unwrap();
+        assert_eq!(created_script2.file_name().unwrap(), "tool 2.sh");
+        // Untouched undo removes tool 2.sh.
+        let (_r, mut rx) = start(24, Job::Reverse(rec_tpl2));
+        let (_, errs) = drain(&mut rx);
+        assert!(errs.is_empty(), "{errs:?}");
+        assert!(!created_script2.exists());
+        // Same-length edit to tool.sh must be caught by digest even if mtime/size match.
+        let orig_mtime = std::fs::metadata(&created_script).unwrap().modified().unwrap();
+        std::fs::write(&created_script, "#!/bin/sh\necho NO\n").unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&created_script).unwrap();
+        let _ = f.set_modified(orig_mtime);
+        drop(f);
+        let (_r, mut rx) = start(25, Job::Reverse(rec_tpl));
+        let (_, errs) = drain(&mut rx);
+        assert!(!errs.is_empty(), "expected digest mismatch to protect same-length edit");
+        assert_eq!(std::fs::read_to_string(&created_script).unwrap(), "#!/bin/sh\necho NO\n");
+
+        // 4. Create Folder: Undo refuses if user added a file inside it.
+        let (dir, rec_dir) = new_folder(&work).unwrap();
+        std::fs::write(dir.join("keep.txt"), "user work").unwrap();
+        let (_r, mut rx) = start(26, Job::Reverse(rec_dir));
+        let (_, errs) = drain(&mut rx);
+        assert!(!errs.is_empty());
+        assert_eq!(std::fs::read_to_string(dir.join("keep.txt")).unwrap(), "user work");
+
+        // 5. Duplicate folder: untouched undoes cleanly; modified child refuses Undo.
+        let orig_dir = work.join("project");
+        std::fs::create_dir_all(&orig_dir).unwrap();
+        std::fs::write(orig_dir.join("a.txt"), "v1").unwrap();
+        let (_r, mut rx) = start(27, Job::Duplicate(vec![orig_dir.clone()]));
+        let (rec_dup, errs) = drain(&mut rx);
+        assert!(errs.is_empty(), "{errs:?}");
+        let dup_dir = work.join("project (copy)");
+        assert_eq!(std::fs::read_to_string(dup_dir.join("a.txt")).unwrap(), "v1");
+        std::fs::write(dup_dir.join("a.txt"), "v2-edited").unwrap();
+        let (_r, mut rx) = start(28, Job::Reverse(rec_dup.unwrap()));
+        let (_, errs) = drain(&mut rx);
+        assert!(!errs.is_empty());
+        assert_eq!(std::fs::read_to_string(dup_dir.join("a.txt")).unwrap(), "v2-edited");
+
+        // 6. Make Link: untouched link undoes; retargeted link refuses Undo.
+        let (rec_link, errs) = link_in_place(std::slice::from_ref(&orig_dir));
+        assert!(errs.is_empty(), "{errs:?}");
+        let link_path = work.join("Link to project");
+        assert!(link_path.symlink_metadata().unwrap().file_type().is_symlink());
+        let (_r, mut rx) = start(29, Job::Reverse(rec_link.unwrap()));
+        let (_, errs) = drain(&mut rx);
+        assert!(errs.is_empty(), "{errs:?}");
+        assert!(link_path.symlink_metadata().is_err());
+
+        let (rec_link2, errs) = link_in_place(std::slice::from_ref(&orig_dir));
+        assert!(errs.is_empty(), "{errs:?}");
+        std::fs::remove_file(&link_path).unwrap();
+        std::os::unix::fs::symlink(&work, &link_path).unwrap();
+        let (_r, mut rx) = start(30, Job::Reverse(rec_link2.unwrap()));
+        let (_, errs) = drain(&mut rx);
+        assert!(!errs.is_empty());
+        assert_eq!(std::fs::read_link(&link_path).unwrap(), work);
+
+        let _ = std::fs::set_permissions(&script_tpl, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
