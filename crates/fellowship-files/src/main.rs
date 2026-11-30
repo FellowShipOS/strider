@@ -22,6 +22,7 @@ mod under;
 mod folder;
 mod gvfs;
 mod icons;
+mod marquee;
 mod md5;
 mod menus;
 mod terminal;
@@ -109,6 +110,8 @@ pub enum Message {
     Act(actions::Action),
     CursorAt(iced::Point),
     TouchDown(iced::Point),
+    MarqueeStart(iced::Rectangle, iced::Point),
+    MarqueeScrollTick,
     /// Escape that a text field kept for itself (renaming).
     EscapeCaptured,
     Dnd(dnd::Dnd),
@@ -181,6 +184,8 @@ pub struct Files {
     pub cursor: iced::Point,
     pub properties: Option<actions::Properties>,
     pub drag: Option<dnd::Drag>,
+    /// Active rubber-band (selector box) drag gesture.
+    pub marquee: Option<marquee::Marquee>,
     /// Items currently lifted in an active Wayland drag (dimmed in the source view).
     pub dragging_paths: Vec<PathBuf>,
     /// Middle-button drag handed to Wayland: ask what to do if dropped inside Strider.
@@ -319,6 +324,7 @@ impl Files {
             cursor: iced::Point::ORIGIN,
             properties: None,
             drag: None,
+            marquee: None,
             dragging_paths: Vec::new(),
             drag_ask: false,
             incoming: false,
@@ -406,6 +412,7 @@ impl Files {
 
     /// Filter and sort again, keeping the named items selected.
     fn refilter(&mut self, keep: &[String]) {
+        self.marquee = None;
         let mut visible: Vec<Entry> = self.all.iter().filter(|e| self.prefs.show_hidden || !e.hidden).cloned().collect();
         folder::sort(&mut visible, self.folder.sort, self.folder.reverse, &self.mime);
         self.selected = visible.iter().map(|e| keep.contains(&e.name)).collect();
@@ -428,6 +435,7 @@ impl Files {
     /// aren't on disk arrive later, through GIO.
     pub fn visit(&mut self, dir: PathBuf, hist: net::Hist) -> Task<Message> {
         self.drag = None;
+        self.marquee = None;
         self.pending_open = None;
         self.last_click = None;
         self.dragging_paths.clear();
@@ -543,6 +551,38 @@ impl Files {
         (((self.width - pane - 24.0) / view::cell_width(self.folder.zoom)).floor() as usize).max(1)
     }
 
+    pub fn marquee_layout(&self, viewport: iced::Rectangle) -> marquee::LayoutInfo {
+        marquee::LayoutInfo {
+            view: self.folder.view,
+            zoom: self.folder.zoom,
+            columns: self.columns(),
+            count: self.visible.len(),
+            viewport_w: viewport.width,
+            viewport_h: viewport.height.max(self.viewport_h),
+        }
+    }
+
+    fn apply_marquee_selection(&mut self) {
+        let Some(m) = &self.marquee else { return };
+        if !m.active {
+            return;
+        }
+        let layout = self.marquee_layout(m.viewport);
+        self.selected = m.compute_selection(self.scroll_y, &layout);
+    }
+
+    fn cancel_marquee(&mut self) -> bool {
+        let Some(m) = self.marquee.take() else { return false };
+        m.cancel(&mut self.selected, &mut self.anchor);
+        true
+    }
+
+    fn finish_marquee(&mut self) -> bool {
+        let Some(m) = self.marquee.take() else { return false };
+        m.finish(&mut self.selected, &mut self.anchor);
+        true
+    }
+
     pub fn select_index(&mut self, i: usize) -> Task<Message> {
         self.selected.fill(false);
         if let Some(s) = self.selected.get_mut(i) {
@@ -624,6 +664,9 @@ impl Files {
             return Task::none();
         }
         if key == Key::Named(Named::Escape) {
+            if self.cancel_marquee() {
+                return Task::none();
+            }
             if self.password.is_some() {
                 return self.update(Message::Net(net::Net::PasswordAnswer(false)));
             }
@@ -1105,6 +1148,9 @@ impl Files {
             Message::Scrolled(y, h) => {
                 self.scroll_y = y;
                 self.viewport_h = h;
+                if self.marquee.as_ref().is_some_and(|m| m.active) {
+                    self.apply_marquee_selection();
+                }
                 Task::none()
             }
             Message::Resized(size) => {
@@ -1125,11 +1171,49 @@ impl Files {
                 crossdrag::stop();
                 iced::exit()
             }
-            Message::Act(action) => self.act(action),
+            Message::Act(action) => {
+                if matches!(action, Action::Context(_)) {
+                    self.marquee = None;
+                }
+                self.act(action)
+            }
             Message::CursorAt(p) => {
                 self.cursor = p;
+                if let Some(m) = &mut self.marquee {
+                    if m.update_cursor(p) {
+                        self.apply_marquee_selection();
+                    }
+                    return Task::none();
+                }
                 self.moved();
                 self.leave_window();
+                Task::none()
+            }
+            Message::MarqueeStart(viewport, local) => {
+                self.drag = None;
+                self.pending_open = None;
+                self.last_click = None;
+                let mode = marquee::Mode::from_modifiers(self.modifiers.control(), self.modifiers.shift());
+                self.marquee = Some(marquee::Marquee::start(
+                    viewport,
+                    local,
+                    self.scroll_y,
+                    self.selected.clone(),
+                    self.anchor,
+                    mode,
+                ));
+                Task::none()
+            }
+            Message::MarqueeScrollTick => {
+                let next = self.marquee.as_ref().filter(|m| m.active).and_then(|m| {
+                    let layout = self.marquee_layout(m.viewport);
+                    m.step_scroll(self.scroll_y, &layout)
+                });
+                if let Some(y) = next {
+                    self.scroll_y = y;
+                    self.apply_marquee_selection();
+                    return iced::widget::operation::scroll_to(VIEW_ID, iced::widget::scrollable::AbsoluteOffset { x: 0.0, y });
+                }
                 Task::none()
             }
             Message::TouchDown(p) => {
@@ -1142,6 +1226,10 @@ impl Files {
                 if let Some((_, _, pos)) = &mut self.last_click {
                     *pos = p;
                 }
+                Task::none()
+            }
+            Message::Dnd(dnd::Dnd::Released) if self.marquee.is_some() => {
+                self.finish_marquee();
                 Task::none()
             }
             Message::Dnd(event) => self.dnd(event),
@@ -1164,6 +1252,9 @@ impl Files {
             Message::Tab(m) => self.tab_msg(m),
             Message::Find(f) => self.find(f),
             Message::EscapeCaptured => {
+                if self.cancel_marquee() {
+                    return Task::none();
+                }
                 if self.renaming.is_some() {
                     self.renaming = None;
                 }
@@ -1223,6 +1314,11 @@ impl Files {
                 _ => None,
             }),
             iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::Tick),
+            if self.marquee.as_ref().is_some_and(|m| m.active) {
+                iced::time::every(std::time::Duration::from_millis(16)).map(|_| Message::MarqueeScrollTick)
+            } else {
+                Subscription::none()
+            },
             iced::window::open_events().map(Message::Opened),
             iced::window::close_requests().map(|_| Message::Close),
             if crossdrag::attached() {
