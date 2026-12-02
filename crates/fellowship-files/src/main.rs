@@ -1277,8 +1277,8 @@ impl Files {
                 Task::none()
             }
             Message::About => {
-                let release = fellowship_ipc::release::installed()
-                    .map(|v| format!(" {}", fellowship_ipc::release::release(&v)))
+                let release = fellowship_version::installed()
+                    .map(|v| format!(" {}", fellowship_version::release(&v)))
                     .unwrap_or_default();
                 self.notice(format!("Strider, from FellowshipOS{release}: old Nautilus's way of working, rebuilt."));
                 Task::none()
