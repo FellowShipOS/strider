@@ -1,5 +1,7 @@
 # Strider
 
+**Federated architecture (Desktop 0.14.0+):** Strider is independent and no longer edited under `fellowship-desktop/crates/fellowship-files`. Desktop owns packaging and integration tests; fellowship-libs owns shared crates. See the [repository ownership map](https://github.com/slackerchris/fellowship-libs/blob/main/ARCHITECTURE.md) and [agent guidance](AGENTS.md).
+
 The FellowshipOS file manager: old (GNOME 2) Nautilus's way of working,
 rebuilt in Rust with iced. A browser window by default, spatial windows as an
 option, the freedesktop Trash and thumbnails, Open With, network places
