@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+
+# Every git dependency is pinned by tag; Cargo.lock records the tag's commit
+# and builds use --locked (AGENTS.md, "Releases").
+[workspace.dependencies]
+fellowship-ipc = { git = "https://github.com/slackerchris/fellowship-libs", tag = "v0.4.0" }
+fellowship-theme = { git = "https://github.com/slackerchris/fellowship-libs", tag = "v0.4.0" }
+fellowship-util = { git = "https://github.com/slackerchris/fellowship-libs", tag = "v0.4.0" }
+natural-order = { git = "https://github.com/slackerchris/fellowship-libs", tag = "v0.4.0" }
+freedesktop-trash = { git = "https://github.com/slackerchris/fellowship-libs", tag = "v0.4.0" }
+freedesktop-thumbnails = { git = "https://github.com/slackerchris/fellowship-libs", tag = "v0.4.0" }
+open-with = { git = "https://github.com/slackerchris/fellowship-libs", tag = "v0.4.0" }
+strider-view = { git = "https://github.com/slackerchris/fellowship-libs", tag = "v0.4.0" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Quick to rebuild, but iced and the image decoders run optimized: an
+# unoptimized file manager is too slow to judge.
+[profile.dev.package."*"]
+opt-level = 2
