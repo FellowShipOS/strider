@@ -77,7 +77,7 @@ impl Prefs {
             let _ = std::fs::create_dir_all(dir);
         }
         if let Ok(body) = serde_json::to_string_pretty(self) {
-            if let Err(e) = fellowship_apps::atomic_write(&f, &body) {
+            if let Err(e) = fellowship_util::atomic_write(&f, &body) {
                 tracing::warn!("couldn't remember view settings in {}: {e}", f.display());
             }
         }

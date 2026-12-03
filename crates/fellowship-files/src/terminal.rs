@@ -6,7 +6,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use fellowship_apps::OwnSession;
+use fellowship_util::OwnSession;
 use gio::prelude::*;
 
 /// What a terminal can do with a file.

@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use fellowship_apps::icons::{Context, IconFiles, is_vector};
+use fellowship_theme::icons::files::{Context, IconFiles, is_vector};
 use iced::widget::{image, svg};
 use iced::{Element, Length};
 
