@@ -15,6 +15,9 @@ progress are [docs/files-design.md](docs/files-design.md).
   the VM tests stay in fellowship-desktop, since they need the desktop. They
   build Strider from `FELLOWSHIP_STRIDER_SRC` (default `external/strider`
   there). Run them before tagging a release the desktop will ship.
+- The icons in `assets/icons/files/` are also kept in fellowship-desktop,
+  whose Fellowship icon family is drawn from `folder.svg`: a redrawn icon is
+  changed in both repositories.
 - `main` is the one long-lived branch. One commit, one area, with the area as
   the subject's prefix (`files:`, `docs:`).
 
