@@ -6,9 +6,7 @@ edition.workspace = true
 
 [dependencies]
 fellowship-ipc.workspace = true
-fellowship-version.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-fellowship-apps.workspace = true
 fellowship-theme.workspace = true
 fellowship-util.workspace = true
 natural-order.workspace = true

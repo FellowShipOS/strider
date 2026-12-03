@@ -1277,10 +1277,7 @@ impl Files {
                 Task::none()
             }
             Message::About => {
-                let release = fellowship_version::installed()
-                    .map(|v| format!(" {}", fellowship_version::release(&v)))
-                    .unwrap_or_default();
-                self.notice(format!("Strider, from FellowshipOS{release}: old Nautilus's way of working, rebuilt."));
+                self.notice(about_line(&os_release()));
                 Task::none()
             }
         }
@@ -1400,4 +1397,40 @@ fn main() -> iced::Result {
         .subscription(Files::subscription)
         .window(window)
         .run()
+}
+
+/// The system's os-release: `/usr/lib/os-release`, which FellowshipOS's
+/// `fellowship-release` writes, else `/etc/os-release`.
+fn os_release() -> String {
+    std::fs::read_to_string("/usr/lib/os-release").or_else(|_| std::fs::read_to_string("/etc/os-release")).unwrap_or_default()
+}
+
+/// The About line: the FellowshipOS release from os-release (its `ID` and
+/// `IMAGE_VERSION`), so Strider needs nothing of the desktop's to say it, and
+/// on another system no FellowshipOS release at all.
+fn about_line(os_release: &str) -> String {
+    let field = |key: &str| {
+        os_release.lines().find_map(|line| line.strip_prefix(key)?.strip_prefix('=').map(|v| v.trim().trim_matches('"').to_string()))
+    };
+    match (field("ID").as_deref(), field("IMAGE_VERSION")) {
+        (Some("fellowshipos"), Some(version)) if !version.is_empty() => {
+            format!("Strider, from FellowshipOS {version}: old Nautilus's way of working, rebuilt.")
+        }
+        (Some("fellowshipos"), _) => "Strider, from FellowshipOS: old Nautilus's way of working, rebuilt.".into(),
+        _ => "Strider: old Nautilus's way of working, rebuilt.".into(),
+    }
+}
+
+#[cfg(test)]
+mod about_tests {
+    use super::about_line;
+
+    #[test]
+    fn about_names_the_fellowshipos_release_only_on_fellowshipos() {
+        let ours = "PRETTY_NAME=\"FellowshipOS Desktop 0.13.1 (The Shire)\"\nID=fellowshipos\nIMAGE_VERSION=\"0.13.1\"\nVERSION_ID=\"13\"\n";
+        assert_eq!(about_line(ours), "Strider, from FellowshipOS 0.13.1: old Nautilus's way of working, rebuilt.");
+        let ubuntu = "PRETTY_NAME=\"Ubuntu 26.04.1 LTS\"\nID=ubuntu\nVERSION_ID=\"26.04\"\n";
+        assert_eq!(about_line(ubuntu), "Strider: old Nautilus's way of working, rebuilt.");
+        assert_eq!(about_line(""), "Strider: old Nautilus's way of working, rebuilt.");
+    }
 }
