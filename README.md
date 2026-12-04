@@ -12,7 +12,8 @@ The design and its milestones are in [docs/files-design.md](docs/files-design.md
 ## Building
 
 ```sh
-cargo build --release
+cargo build --locked --release
+cargo test --locked
 ```
 
 The program is `fellowship-files` and its app ID `org.fellowship.Files`

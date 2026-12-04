@@ -2,6 +2,29 @@
 
 Strider keeps its own version, apart from FellowshipOS Desktop's.
 
+## Unreleased
+
+- **Folder merge & conflict safety** (`c4ce2cc`): choosing *Merge* with *Apply
+  to all* now auto-merges folders only and still prompts on conflicting files
+  inside them instead of silently deleting them; replacing a file during a
+  merge moves the existing file to Trash (matching top-level Replace);
+  folder-over-file collisions inside a merge prompt instead of failing with
+  `ENOTDIR`.
+- **Reliable recursive copy & cross-disk move progress** (`c4ce2cc`):
+  `copy_tree` now reports `read_dir` I/O errors instead of treating unreadable
+  directories as empty, and cross-disk moves track byte progress instead of
+  mixing item counts with bytes.
+- **Live ISO drag-and-drop, GVfs responsiveness & Shift-arrow selection**
+  (`c4e0619`): `same_disk` now checks the source's parent folder device ID so
+  lower-layer overlayfs files move instead of copying; the 1 s directory/image
+  poll skips GVfs FUSE mounts so a vanished share does not freeze the UI
+  thread; `Shift+Arrow`/`Home`/`End`/`PageUp`/`PageDown` now extend selection.
+- **Encrypted-volume prompt, per-disk Empty Trash & thumbnails** (`6aeba49`):
+  encrypted-volume unlock prompts default to not caching passphrases in
+  plaintext, use *"Unlock drive"* / *"Unlock"* wording, and clean up mount
+  operations on error; *Empty Trash* empties the viewed `.Trash-$UID/files`
+  folder when open; removed unsupported `image/x-tga` from `thumbnailable()`.
+
 ## 0.1.0 (2026-12-02)
 
 - Moved from fellowship-desktop into its own repository, with its history,
