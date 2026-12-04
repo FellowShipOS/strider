@@ -523,9 +523,10 @@ impl Files {
                     domain: ask.domain.clone(),
                     password: String::new(),
                     anonymous: false,
-                    // Chris asked for remembering for the session (2026-11-19);
-                    // forgetting at once made every share ask again.
-                    remember: true,
+                    // Remember network-share passwords for the session (Chris,
+                    // 2026-11-19), but never default to caching encrypted-volume
+                    // passphrases in plaintext.
+                    remember: !ask.server.starts_with("volume:"),
                     ask,
                 });
                 iced::widget::operation::focus(PASSWORD_ID)

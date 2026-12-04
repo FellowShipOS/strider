@@ -646,6 +646,7 @@ async fn mount_device(req: u64, key: String) -> Event {
     if volume.get_mount().is_none() {
         let op = new_op(&key);
         if let Err(e) = volume.mount_future(gio::MountMountFlags::NONE, Some(&op)).await {
+            gave_up(&op);
             if !e.matches(gio::IOErrorEnum::FailedHandled) {
                 return failed(format!("Couldn\u{2019}t open \u{201c}{}\u{201d}: {}", volume.name(), e.message()));
             }

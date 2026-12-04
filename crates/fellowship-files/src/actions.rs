@@ -474,7 +474,13 @@ impl Files {
                 self.run_job(Job::Restore(paths), Direction::Do)
             }
             Action::EmptyTrash => {
-                let items = trash::home_items();
+                let items = if self.in_trash() && !self.is_remote() {
+                    std::fs::read_dir(&self.dir)
+                        .map(|r| r.flatten().map(|e| e.path()).collect::<Vec<_>>())
+                        .unwrap_or_default()
+                } else {
+                    trash::home_items()
+                };
                 if items.is_empty() {
                     self.notice("The Trash is already empty.");
                 } else {

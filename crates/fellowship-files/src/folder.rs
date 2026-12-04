@@ -193,7 +193,7 @@ pub fn thumbnailable(e: &Entry) -> bool {
     !e.is_dir
         && matches!(
             e.mime.as_str(),
-            "image/jpeg" | "image/png" | "image/webp" | "image/gif" | "image/bmp" | "image/tiff" | "image/x-tga"
+            "image/jpeg" | "image/png" | "image/webp" | "image/gif" | "image/bmp" | "image/tiff"
         )
 }
 

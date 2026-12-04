@@ -385,7 +385,13 @@ pub fn password(s: &Files) -> Option<Element<'_, Message>> {
     let field = |label: &'static str, value: &str, f: fn(String) -> Message| {
         row![text(label).size(px(13.0)).width(px(100.0)), text_input("", value).on_input(f).style(style::location_input).padding([5, 8]).size(px(14.0))].spacing(10).align_y(Alignment::Center)
     };
-    let mut body = column![text(format!("Connect to {}", p.ask.server)).size(px(18.0)), text(p.ask.message.clone()).size(px(13.0)).style(style::muted)].spacing(12);
+    let is_volume = p.ask.server.starts_with("volume:");
+    let heading = if is_volume {
+        "Unlock drive".to_string()
+    } else {
+        format!("Connect to {}", p.ask.server)
+    };
+    let mut body = column![text(heading).size(px(18.0)), text(p.ask.message.clone()).size(px(13.0)).style(style::muted)].spacing(12);
     if p.ask.anonymous_ok {
         body = body.push(
             column![
@@ -432,7 +438,8 @@ pub fn password(s: &Files) -> Option<Element<'_, Message>> {
             .spacing(6),
         );
     }
-    body = body.push(row![space().width(Length::Fill), secondary("Cancel", Message::Net(Net::PasswordAnswer(false))), primary("Connect", Message::Net(Net::PasswordAnswer(true)))].spacing(10));
+    let confirm_label = if is_volume { "Unlock" } else { "Connect" };
+    body = body.push(row![space().width(Length::Fill), secondary("Cancel", Message::Net(Net::PasswordAnswer(false))), primary(confirm_label, Message::Net(Net::PasswordAnswer(true)))].spacing(10));
     Some(modal(body.into(), 500.0))
 }
 
