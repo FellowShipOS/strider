@@ -294,7 +294,7 @@ pub fn start(id: u64, job: Job) -> (Running, iced::futures::channel::mpsc::Unbou
     let running = Running { id, title: job.title(), cancel: cancel.clone(), started: std::time::Instant::now(), done: 0, total: 0, now: String::new() };
     std::thread::spawn(move || {
         let reversing = matches!(job, Job::Reverse(_));
-        let mut w = Worker { id, tx: tx.clone(), cancel, errors: Vec::new(), done: 0, total: 0, apply_all: None, last_report: std::time::Instant::now() };
+        let mut w = Worker { id, tx: tx.clone(), cancel, errors: Vec::new(), done: 0, total: 0, apply_all: None, apply_all_merge: false, last_report: std::time::Instant::now() };
         let record = w.run(job);
         let cancelled = w.cancelled();
         let _ = tx.unbounded_send(Event::Finished { id, record, errors: w.errors, cancelled, reversing });
@@ -310,7 +310,17 @@ struct Worker {
     done: u64,
     total: u64,
     apply_all: Option<Answer>,
+    apply_all_merge: bool,
     last_report: std::time::Instant,
+}
+
+fn same_device(src: &Path, dest: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let src_parent = src.parent().unwrap_or(src);
+    match (std::fs::metadata(src_parent), std::fs::metadata(dest)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev(),
+        _ => false,
+    }
 }
 
 /// Bytes in a file or folder, for progress.
@@ -367,10 +377,13 @@ impl Worker {
     }
 
     fn ask(&mut self, source: &Path, target: &Path) -> Answer {
+        let both_folders = source.is_dir() && target.is_dir();
+        if both_folders && self.apply_all_merge {
+            return Answer::Merge;
+        }
         if let Some(a) = &self.apply_all {
             return a.clone();
         }
-        let both_folders = source.is_dir() && target.is_dir();
         let suggestion = name_of(&free_copy_name(target.parent().unwrap_or(Path::new("/")), &name_of(target), source.is_dir()));
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         let conflict = Conflict { source: source.to_path_buf(), target: target.to_path_buf(), both_folders, suggestion };
@@ -379,8 +392,12 @@ impl Worker {
         }
         match reply_rx.recv() {
             Ok((answer, all)) => {
-                if all && !matches!(answer, Answer::Rename(_)) {
-                    self.apply_all = Some(answer.clone());
+                if all {
+                    match &answer {
+                        Answer::Merge => self.apply_all_merge = true,
+                        Answer::Rename(_) => {}
+                        _ => self.apply_all = Some(answer.clone()),
+                    }
                 }
                 if answer == Answer::Cancel {
                     self.cancel.store(true, Ordering::Relaxed);
@@ -411,7 +428,7 @@ impl Worker {
                     } else {
                         dest.join(name_of(&src))
                     };
-                    if let Some(t) = self.place(&src, &target, false) {
+                    if let Some(t) = self.place(&src, &target, false, false) {
                         if let Ok(snap) = Snapshot::capture(&t) {
                             made.push(snap);
                         }
@@ -432,7 +449,7 @@ impl Worker {
                     };
                     let is_dir = src.symlink_metadata().map(|m| m.is_dir()).unwrap_or(false);
                     let target = free_copy_name(&dest, &name_of(&src), is_dir);
-                    if let Some(t) = self.place(&src, &target, false) {
+                    if let Some(t) = self.place(&src, &target, false, false) {
                         if let Ok(snap) = Snapshot::capture(&t) {
                             made.push(snap);
                         }
@@ -441,7 +458,10 @@ impl Worker {
                 (!made.is_empty()).then_some(Record::Made(made, "Duplicate"))
             }
             Job::Move { sources, dest } => {
-                self.total = sources.len() as u64;
+                self.total = sources
+                    .iter()
+                    .map(|s| if same_device(s, &dest) { 1 } else { weight(s) })
+                    .sum();
                 let mut moved = Vec::new();
                 for src in sources {
                     if self.cancelled() {
@@ -455,10 +475,10 @@ impl Worker {
                         continue;
                     }
                     let target = dest.join(name_of(&src));
-                    if let Some(t) = self.place(&src, &target, true) {
+                    let same_fs = same_device(&src, &dest);
+                    if let Some(t) = self.place(&src, &target, true, same_fs) {
                         moved.push((src, t));
                     }
-                    self.done += 1;
                 }
                 (!moved.is_empty()).then_some(Record::Moved(moved))
             }
@@ -660,12 +680,17 @@ impl Worker {
 
     /// Copy or move one item to `target`, asking if its name is taken.
     /// Returns where it ended up.
-    fn place(&mut self, src: &Path, target: &Path, moving: bool) -> Option<PathBuf> {
+    fn place(&mut self, src: &Path, target: &Path, moving: bool, counted_as_one: bool) -> Option<PathBuf> {
         let mut target = target.to_path_buf();
         let mut merge = false;
         while target.symlink_metadata().is_ok() {
             match self.ask(src, &target) {
-                Answer::Skip | Answer::Cancel => return None,
+                Answer::Skip | Answer::Cancel => {
+                    if counted_as_one {
+                        self.done += 1;
+                    }
+                    return None;
+                }
                 Answer::Rename(name) => match valid_entry_name(&name) {
                     Ok(valid) => target.set_file_name(valid),
                     Err(e) => {
@@ -673,9 +698,14 @@ impl Worker {
                         return None;
                     }
                 },
-                Answer::Merge => {
+                Answer::Merge if src.is_dir() && target.is_dir() => {
                     merge = true;
                     break;
+                }
+                Answer::Merge => {
+                    // Defensive: Merge only applies when both sides are folders.
+                    self.errors.push(format!("\u{201c}{}\u{201d} can't be merged into a file.", name_of(src)));
+                    return None;
                 }
                 Answer::Replace => {
                     if let Err(e) = trash::trash(&target).map(|_| ()).or_else(|_| trash::delete(&target)) {
@@ -688,11 +718,20 @@ impl Worker {
         }
         if moving && !merge {
             if std::fs::rename(src, &target).is_ok() {
+                if counted_as_one {
+                    self.done += 1;
+                }
                 return Some(target);
             }
-            // Another disk: copy each item and only remove sources that moved cleanly.
+            // Another disk (or rename fallback): copy each item and only remove sources that moved cleanly.
+            if counted_as_one {
+                self.total += weight(src).saturating_sub(1);
+            }
             let out = self.copy_tree(src, &target, true);
             return (out.complete() && !self.cancelled()).then_some(target);
+        }
+        if counted_as_one {
+            self.total += weight(src).saturating_sub(1);
         }
         let out = self.copy_tree(src, &target, moving);
         (!merge && out.complete() && !self.cancelled()).then_some(target)
@@ -734,14 +773,37 @@ impl Worker {
                 }
             }
             self.done += 1;
-            let children: Vec<PathBuf> = std::fs::read_dir(src).map(|r| r.flatten().map(|e| e.path()).collect()).unwrap_or_default();
             let mut ok = true;
             let mut skipped = false;
+            let children: Vec<PathBuf> = match std::fs::read_dir(src) {
+                Ok(entries) => {
+                    let mut out = Vec::new();
+                    for entry in entries {
+                        match entry {
+                            Ok(e) => out.push(e.path()),
+                            Err(e) => {
+                                self.errors.push(format!("Couldn't read \u{201c}{}\u{201d}: {e}", name_of(src)));
+                                ok = false;
+                            }
+                        }
+                    }
+                    out
+                }
+                Err(e) => {
+                    self.errors.push(format!("Couldn't read \u{201c}{}\u{201d}: {e}", name_of(src)));
+                    return CopyOutcome::failed();
+                }
+            };
             'children: for child in children {
                 let mut target = dst.join(name_of(&child));
                 let child_is_dir = child.symlink_metadata().map(|m| m.is_dir()).unwrap_or(false);
-                while target.symlink_metadata().is_ok() && !child_is_dir {
-                    // Merging folders: a file already there is a conflict too.
+                while let Ok(tmeta) = target.symlink_metadata() {
+                    let target_is_dir = tmeta.is_dir();
+                    if child_is_dir && target_is_dir {
+                        // Merging two folders: recurse into the existing subfolder.
+                        break;
+                    }
+                    // Merging folders: a file conflict or file/folder mismatch asks first.
                     match self.ask(&child, &target) {
                         Answer::Skip => {
                             skipped = true;
@@ -756,8 +818,14 @@ impl Worker {
                                 continue 'children;
                             }
                         },
-                        _ => {
-                            if let Err(e) = trash::delete(&target) {
+                        Answer::Merge if child_is_dir && target_is_dir => break,
+                        Answer::Merge => {
+                            self.errors.push(format!("\u{201c}{}\u{201d} can't be merged with \u{201c}{}\u{201d}.", name_of(&child), name_of(&target)));
+                            ok = false;
+                            continue 'children;
+                        }
+                        Answer::Replace => {
+                            if let Err(e) = trash::trash(&target).map(|_| ()).or_else(|_| trash::delete(&target)) {
                                 self.errors.push(e);
                                 ok = false;
                                 continue 'children;
@@ -881,7 +949,7 @@ fn move_one(from: &Path, to: &Path) -> Result<(), String> {
         return Ok(());
     }
     let (tx, _rx) = iced::futures::channel::mpsc::unbounded();
-    let mut w = Worker { id: 0, tx, cancel: Arc::new(AtomicBool::new(false)), errors: Vec::new(), done: 0, total: 0, apply_all: None, last_report: std::time::Instant::now() };
+    let mut w = Worker { id: 0, tx, cancel: Arc::new(AtomicBool::new(false)), errors: Vec::new(), done: 0, total: 0, apply_all: None, apply_all_merge: false, last_report: std::time::Instant::now() };
     if w.copy_tree(from, to, true).complete() {
         Ok(())
     } else {
@@ -999,7 +1067,7 @@ pub fn new_from_template(dir: &Path, template: &Path) -> Result<(PathBuf, Record
             match std::fs::create_dir(&path) {
                 Ok(()) => {
                     let (tx, _rx) = iced::futures::channel::mpsc::unbounded();
-                    let mut w = Worker { id: 0, tx, cancel: Arc::new(AtomicBool::new(false)), errors: Vec::new(), done: 0, total: 0, apply_all: None, last_report: std::time::Instant::now() };
+                    let mut w = Worker { id: 0, tx, cancel: Arc::new(AtomicBool::new(false)), errors: Vec::new(), done: 0, total: 0, apply_all: None, apply_all_merge: false, last_report: std::time::Instant::now() };
                     let src_dir = std::fs::canonicalize(template).unwrap_or_else(|_| template.to_path_buf());
                     let out = w.copy_tree(&src_dir, &path, false);
                     if !out.complete() {
@@ -1322,6 +1390,100 @@ mod tests {
         assert_eq!(std::fs::read_link(&link_path).unwrap(), work);
 
         let _ = std::fs::set_permissions(&script_tpl, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn merge_apply_all_still_asks_on_file_conflict_and_trashes_replaced() {
+        let _turn = crate::trash::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = std::env::temp_dir().join(format!("strider-ops-merge-all-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let xdg_data = d.join("xdg_data");
+        std::fs::create_dir_all(&xdg_data).unwrap();
+        // SAFETY: serialized under ENV_LOCK.
+        let prev_xdg = std::env::var_os("XDG_DATA_HOME");
+        unsafe { std::env::set_var("XDG_DATA_HOME", &xdg_data) };
+
+        std::fs::create_dir_all(d.join("from/pack")).unwrap();
+        std::fs::create_dir_all(d.join("to/pack")).unwrap();
+        std::fs::write(d.join("from/pack/conflict.txt"), "new-version").unwrap();
+        std::fs::write(d.join("to/pack/conflict.txt"), "old-version").unwrap();
+
+        let mut prompts = 0usize;
+        let (_r, mut rx) = start(31, Job::Copy { sources: vec![d.join("from/pack")], dest: d.join("to") });
+        let (_rec, errs) = drain_with(&mut rx, |c| {
+            prompts += 1;
+            if c.both_folders {
+                // Choose Merge + Apply to all: must NOT silently delete inner conflicting files!
+                (Answer::Merge, true)
+            } else {
+                (Answer::Replace, false)
+            }
+        });
+
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(prompts, 2, "must still ask about the inner file conflict after Merge + apply_all");
+        assert_eq!(std::fs::read_to_string(d.join("to/pack/conflict.txt")).unwrap(), "new-version");
+        // The replaced inner file should have been moved to Trash, not permanently deleted.
+        let trashed = crate::trash::home_items();
+        assert!(!trashed.is_empty(), "replaced file during merge should be moved to Trash");
+        assert_eq!(std::fs::read_to_string(&trashed[0]).unwrap(), "old-version");
+
+        match prev_xdg {
+            Some(v) => unsafe { std::env::set_var("XDG_DATA_HOME", v) },
+            None => unsafe { std::env::remove_var("XDG_DATA_HOME") },
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn merge_folder_over_file_asks_instead_of_enotdir() {
+        let _turn = crate::trash::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = std::env::temp_dir().join(format!("strider-ops-folder-over-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("from/pack/sub")).unwrap();
+        std::fs::write(d.join("from/pack/sub/inside.txt"), "hello").unwrap();
+        std::fs::create_dir_all(d.join("to/pack")).unwrap();
+        // Destination has a regular file named "sub" where source has a folder "sub".
+        std::fs::write(d.join("to/pack/sub"), "existing-file").unwrap();
+
+        let mut asked_sub = false;
+        let (_r, mut rx) = start(32, Job::Copy { sources: vec![d.join("from/pack")], dest: d.join("to") });
+        let (_rec, errs) = drain_with(&mut rx, |c| {
+            if c.both_folders {
+                (Answer::Merge, false)
+            } else {
+                asked_sub = true;
+                (Answer::Skip, false)
+            }
+        });
+
+        assert!(errs.is_empty(), "{errs:?}");
+        assert!(asked_sub, "folder-over-file collision inside merge must trigger conflict dialog");
+        assert_eq!(std::fs::read_to_string(d.join("to/pack/sub")).unwrap(), "existing-file");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn copy_tree_reports_unreadable_subdir_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let _turn = crate::trash::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = std::env::temp_dir().join(format!("strider-ops-unreadable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let secret = d.join("from/locked");
+        std::fs::create_dir_all(&secret).unwrap();
+        std::fs::write(secret.join("data.txt"), "important").unwrap();
+        std::fs::create_dir_all(d.join("to")).unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        // Only meaningful when not running as root (root bypasses 0o000).
+        if std::fs::read_dir(&secret).is_err() {
+            let (_r, mut rx) = start(33, Job::Copy { sources: vec![d.join("from")], dest: d.join("to") });
+            let (_rec, errs) = drain(&mut rx);
+            assert!(!errs.is_empty(), "unreadable subdirectory must report an error instead of silently succeeding");
+        }
+
+        let _ = std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o755));
         let _ = std::fs::remove_dir_all(&d);
     }
 }
