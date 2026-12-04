@@ -139,6 +139,8 @@ pub struct Files {
     pub visible: Vec<Entry>,
     pub selected: Vec<bool>,
     anchor: Option<usize>,
+    /// Active end of keyboard selection when extending with Shift+Arrow.
+    nav_cursor: Option<usize>,
     pub error: Option<String>,
     pub prefs: Prefs,
     pub folder: FolderPrefs,
@@ -287,6 +289,7 @@ impl Files {
             visible: Vec::new(),
             selected: Vec::new(),
             anchor: None,
+            nav_cursor: None,
             error: None,
             folder: FolderPrefs::default(),
             prefs,
@@ -588,6 +591,7 @@ impl Files {
         if let Some(s) = self.selected.get_mut(i) {
             *s = true;
             self.anchor = Some(i);
+            self.nav_cursor = Some(i);
         }
         self.scroll_to(i)
     }
@@ -739,7 +743,7 @@ impl Files {
             self.place_menu = None;
         }
         let n = self.visible.len();
-        let current = self.anchor.unwrap_or(0);
+        let current = self.nav_cursor.filter(|&i| i < n).or_else(|| self.anchor.filter(|&i| i < n)).unwrap_or(0);
         let msg = match key.as_ref() {
             Key::Named(Named::Escape) if self.context.is_some() || self.place_menu.is_some() => Some(Message::Act(Action::CloseContext)),
             Key::Named(Named::Escape) if self.confirm.is_some() => Some(Message::Act(Action::Confirm(false))),
@@ -814,6 +818,17 @@ impl Files {
                     Key::Named(Named::Home) => 0,
                     _ => current,
                 };
+                if shift {
+                    let from = self.anchor.filter(|&i| i < n).unwrap_or(next);
+                    let (lo, hi) = if from <= next { (from, next) } else { (next, from) };
+                    self.selected.fill(false);
+                    for s in &mut self.selected[lo..=hi] {
+                        *s = true;
+                    }
+                    self.anchor = Some(from);
+                    self.nav_cursor = Some(next);
+                    return self.scroll_to(next);
+                }
                 return self.select_index(next);
             }
             _ => None,
@@ -1101,12 +1116,14 @@ impl Files {
                 }
                 self.follow_bookmarks();
                 self.network_waited();
-                if !self.is_remote() && !self.searching() && folder::stamp(&self.dir) != self.stamp {
+                let on_gvfs_fuse = places::gvfs_root(&self.dir).is_some();
+                if !self.is_remote() && !on_gvfs_fuse && !self.searching() && folder::stamp(&self.dir) != self.stamp {
                     return self.reload();
                 }
                 // A picture edited in place doesn't change its folder's stamp,
-                // so the ones in sight are looked at themselves.
-                if self.folder.view == ViewKind::Icons {
+                // so the ones in sight are looked at themselves (skip GVfs FUSE
+                // mounts so a vanished server can't freeze the UI thread).
+                if self.folder.view == ViewKind::Icons && !self.is_remote() && !on_gvfs_fuse {
                     for i in view::items_in_sight(self) {
                         if !folder::thumbnailable(&self.visible[i]) {
                             continue;

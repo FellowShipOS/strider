@@ -73,7 +73,10 @@ pub struct Ask {
 }
 
 fn same_disk(a: &Path, b: &Path) -> bool {
-    match (std::fs::symlink_metadata(a), std::fs::metadata(b)) {
+    // Check the parent folder's device for `a` so lower-layer files on a live
+    // overlayfs don't report the squashfs device ID and copy instead of move.
+    let a_dir = a.parent().unwrap_or(a);
+    match (std::fs::metadata(a_dir), std::fs::metadata(b)) {
         (Ok(x), Ok(y)) => x.dev() == y.dev(),
         _ => false,
     }
