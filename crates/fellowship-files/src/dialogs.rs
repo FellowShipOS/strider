@@ -5,7 +5,8 @@
 //! question, Connect to Server, and Open with Other Application.
 
 use fellowship_theme::fonts::px;
-use iced::widget::{button, checkbox, column, container, mouse_area, pick_list, progress_bar, radio, row, scrollable, space, stack, text, text_input};
+use fellowship_focus::{button, text_input};
+use iced::widget::{checkbox, column, container, mouse_area, pick_list, progress_bar, radio, row, scrollable, space, stack, text};
 use iced::{Alignment, Element, Length};
 
 use crate::actions::{Action, Confirm, PermEdit, Tab};
@@ -115,7 +116,14 @@ pub fn context_menu(s: &Files) -> Option<Element<'_, Message>> {
         .on_right_press(Message::Act(Action::CloseContext));
     let mut layers = stack![
         closer,
-        column![space().height(y), row![space().width(x), menu_list_width(items, MENU_WIDTH, active_sub, true, main_clamp)]],
+        column![
+            space().height(y),
+            row![
+                space().width(x),
+                container(menu_list_width(items, MENU_WIDTH, active_sub, true, main_clamp))
+                    .id(iced::widget::Id::new("strider-context-menu"))
+            ]
+        ],
     ];
     if let Some(sub) = sub_layer {
         layers = layers.push(sub);
@@ -133,7 +141,19 @@ pub fn place_menu(s: &Files) -> Option<Element<'_, Message>> {
     let closer = mouse_area(space().width(Length::Fill).height(Length::Fill))
         .on_press(Message::Act(Action::CloseContext))
         .on_right_press(Message::Act(Action::CloseContext));
-    Some(stack![closer, column![space().height(y), row![space().width(x), menu_list(items)]]].into())
+    Some(
+        stack![
+            closer,
+            column![
+                space().height(y),
+                row![
+                    space().width(x),
+                    container(menu_list(items)).id(iced::widget::Id::new("strider-place-menu"))
+                ]
+            ]
+        ]
+        .into(),
+    )
 }
 
 fn primary<'a>(label: &'a str, msg: Message) -> Element<'a, Message> {
@@ -668,7 +688,19 @@ pub fn drop_menu(s: &Files) -> Option<Element<'_, Message>> {
     let x = ask.at.x.min(s.width - 270.0).max(0.0);
     let y = ask.at.y.min(s.height - 150.0).max(0.0);
     let closer = mouse_area(space().width(Length::Fill).height(Length::Fill)).on_press(Message::Dnd(Dnd::Choose(None)));
-    Some(stack![closer, column![space().height(y), row![space().width(x), menu_list(items)]]].into())
+    Some(
+        stack![
+            closer,
+            column![
+                space().height(y),
+                row![
+                    space().width(x),
+                    container(menu_list(items)).id(iced::widget::Id::new("strider-place-menu"))
+                ]
+            ]
+        ]
+        .into(),
+    )
 }
 
 /// Properties of a drive or share: what and where it is, and how full.

@@ -1028,6 +1028,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "cosmic-text",
+ "fellowship-focus",
  "fellowship-ipc",
  "fellowship-theme",
  "fellowship-util",
@@ -1053,9 +1054,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fellowship-focus"
+version = "0.6.0"
+source = "git+https://github.com/slackerchris/fellowship-libs?tag=v0.6.0#2a334bf502948484b1dd65359350036ac540567c"
+dependencies = [
+ "iced",
+]
+
+[[package]]
 name = "fellowship-ipc"
-version = "0.4.0"
-source = "git+https://github.com/slackerchris/fellowship-libs?tag=v0.4.0#8d44d258f9020a8b7352a1da0a0c9972fc089585"
+version = "0.6.0"
+source = "git+https://github.com/slackerchris/fellowship-libs?tag=v0.6.0#2a334bf502948484b1dd65359350036ac540567c"
 dependencies = [
  "anyhow",
  "libc",
@@ -1065,8 +1074,8 @@ dependencies = [
 
 [[package]]
 name = "fellowship-theme"
-version = "0.4.0"
-source = "git+https://github.com/slackerchris/fellowship-libs?tag=v0.4.0#8d44d258f9020a8b7352a1da0a0c9972fc089585"
+version = "0.6.0"
+source = "git+https://github.com/slackerchris/fellowship-libs?tag=v0.6.0#2a334bf502948484b1dd65359350036ac540567c"
 dependencies = [
  "chrono",
  "serde",
@@ -1076,8 +1085,8 @@ dependencies = [
 
 [[package]]
 name = "fellowship-util"
-version = "0.4.0"
-source = "git+https://github.com/slackerchris/fellowship-libs?tag=v0.4.0#8d44d258f9020a8b7352a1da0a0c9972fc089585"
+version = "0.6.0"
+source = "git+https://github.com/slackerchris/fellowship-libs?tag=v0.6.0#2a334bf502948484b1dd65359350036ac540567c"
 dependencies = [
  "libc",
 ]
@@ -1187,8 +1196,8 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 
 [[package]]
 name = "freedesktop-thumbnails"
-version = "0.4.0"
-source = "git+https://github.com/slackerchris/fellowship-libs?tag=v0.4.0#8d44d258f9020a8b7352a1da0a0c9972fc089585"
+version = "0.6.0"
+source = "git+https://github.com/slackerchris/fellowship-libs?tag=v0.6.0#2a334bf502948484b1dd65359350036ac540567c"
 dependencies = [
  "futures-channel",
  "image",
@@ -1198,8 +1207,8 @@ dependencies = [
 
 [[package]]
 name = "freedesktop-trash"
-version = "0.4.0"
-source = "git+https://github.com/slackerchris/fellowship-libs?tag=v0.4.0#8d44d258f9020a8b7352a1da0a0c9972fc089585"
+version = "0.6.0"
+source = "git+https://github.com/slackerchris/fellowship-libs?tag=v0.6.0#2a334bf502948484b1dd65359350036ac540567c"
 dependencies = [
  "chrono",
  "libc",
@@ -2357,8 +2366,8 @@ dependencies = [
 
 [[package]]
 name = "natural-order"
-version = "0.4.0"
-source = "git+https://github.com/slackerchris/fellowship-libs?tag=v0.4.0#8d44d258f9020a8b7352a1da0a0c9972fc089585"
+version = "0.6.0"
+source = "git+https://github.com/slackerchris/fellowship-libs?tag=v0.6.0#2a334bf502948484b1dd65359350036ac540567c"
 
 [[package]]
 name = "ndk"
@@ -2869,8 +2878,8 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "open-with"
-version = "0.4.0"
-source = "git+https://github.com/slackerchris/fellowship-libs?tag=v0.4.0#8d44d258f9020a8b7352a1da0a0c9972fc089585"
+version = "0.6.0"
+source = "git+https://github.com/slackerchris/fellowship-libs?tag=v0.6.0#2a334bf502948484b1dd65359350036ac540567c"
 dependencies = [
  "gio",
 ]
@@ -3873,8 +3882,8 @@ dependencies = [
 
 [[package]]
 name = "strider-view"
-version = "0.4.0"
-source = "git+https://github.com/slackerchris/fellowship-libs?tag=v0.4.0#8d44d258f9020a8b7352a1da0a0c9972fc089585"
+version = "0.6.0"
+source = "git+https://github.com/slackerchris/fellowship-libs?tag=v0.6.0#2a334bf502948484b1dd65359350036ac540567c"
 dependencies = [
  "serde_json",
 ]

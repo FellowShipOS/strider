@@ -672,10 +672,22 @@ impl Files {
         let alt = modifiers.alt();
         let shift = modifiers.shift();
         if self.menu.is_some() {
-            if key == Key::Named(Named::Escape) {
-                self.menu = None;
-            }
-            return Task::none();
+            return match key.as_ref() {
+                Key::Named(Named::Escape) => {
+                    self.menu = None;
+                    Task::none()
+                }
+                Key::Named(Named::ArrowDown) => fellowship_focus::next_in(iced::widget::Id::new("strider-menubar-menu")),
+                Key::Named(Named::ArrowUp) => fellowship_focus::previous_in(iced::widget::Id::new("strider-menubar-menu")),
+                Key::Named(Named::Tab) if !ctrl && !alt => {
+                    if shift {
+                        fellowship_focus::previous_in(iced::widget::Id::new("strider-menubar-menu"))
+                    } else {
+                        fellowship_focus::next_in(iced::widget::Id::new("strider-menubar-menu"))
+                    }
+                }
+                _ => Task::none(),
+            };
         }
         if key == Key::Named(Named::Escape) {
             if self.cancel_marquee() {
@@ -717,10 +729,18 @@ impl Files {
                 return self.update(Message::Act(Action::OpenWithChosen));
             }
         }
-        // Tab and Shift+Tab move between a dialog's fields (iced's text
-        // fields leave Tab alone, so it arrives here).
+        // Tab and Shift+Tab move between controls, toolbar, sidebar, and dialog
+        // fields/buttons (fellowship-focus makes iced buttons focusable too).
         if key == Key::Named(Named::Tab) && !ctrl && !alt {
-            return if shift { iced::widget::operation::focus_previous() } else { iced::widget::operation::focus_next() };
+            if self.context.is_some() {
+                let id = iced::widget::Id::new("strider-context-menu");
+                return if shift { fellowship_focus::previous_in(id) } else { fellowship_focus::next_in(id) };
+            }
+            if self.place_menu.is_some() {
+                let id = iced::widget::Id::new("strider-place-menu");
+                return if shift { fellowship_focus::previous_in(id) } else { fellowship_focus::next_in(id) };
+            }
+            return if shift { fellowship_focus::previous() } else { fellowship_focus::next() };
         }
         let dialog = self.confirm.is_some() || self.conflict.is_some() || self.properties.is_some() || self.password.is_some() || self.question.is_some() || self.connect.is_some() || self.open_with.is_some() || self.marks.is_some() || self.place_props.is_some() || self.compress.is_some();
         if dialog && key != Key::Named(Named::Escape) {
@@ -737,10 +757,22 @@ impl Files {
             }
             return Task::none();
         }
-        if (self.context.is_some() || self.place_menu.is_some()) && key != Key::Named(Named::Escape) {
-            self.context = None;
-            self.context_submenu = None;
-            self.place_menu = None;
+        if self.context.is_some() || self.place_menu.is_some() {
+            let menu_id = iced::widget::Id::new(if self.context.is_some() {
+                "strider-context-menu"
+            } else {
+                "strider-place-menu"
+            });
+            match key.as_ref() {
+                Key::Named(Named::Escape) => return self.update(Message::Act(Action::CloseContext)),
+                Key::Named(Named::ArrowDown) => return fellowship_focus::next_in(menu_id),
+                Key::Named(Named::ArrowUp) => return fellowship_focus::previous_in(menu_id),
+                _ => {
+                    self.context = None;
+                    self.context_submenu = None;
+                    self.place_menu = None;
+                }
+            }
         }
         let n = self.visible.len();
         let current = self.nav_cursor.filter(|&i| i < n).or_else(|| self.anchor.filter(|&i| i < n)).unwrap_or(0);

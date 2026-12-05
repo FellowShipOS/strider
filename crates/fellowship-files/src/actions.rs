@@ -612,7 +612,7 @@ impl Files {
                     self.templates = places::templates();
                 }
                 self.context = Some((item, self.cursor));
-                Task::none()
+                fellowship_focus::next_in(iced::widget::Id::new("strider-context-menu"))
             }
             Action::ContextSubmenu(idx) => {
                 self.context_submenu = idx;

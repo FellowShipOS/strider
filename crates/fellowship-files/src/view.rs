@@ -4,7 +4,8 @@
 use fellowship_theme::fonts::px;
 use std::path::{Path, PathBuf};
 
-use iced::widget::{button, column, container, mouse_area, row, scrollable, space, stack, text, text_input};
+use fellowship_focus::{button, text_input};
+use iced::widget::{column, container, mouse_area, row, scrollable, space, stack, text};
 use iced::{Alignment, Element, Length};
 
 use crate::folder::{self, Entry, SortKey};
@@ -695,7 +696,9 @@ fn page(s: &Files) -> Element<'_, Message> {
     if let Some(id) = s.menu {
         // Under the menu bar, a click anywhere closes the menu.
         let closer = column![space().height(MENU_BAR_HEIGHT), mouse_area(space().width(Length::Fill).height(Length::Fill)).on_press(Message::Menu(None))];
-        layers = layers.push(closer).push(dropdown(s, id));
+        layers = layers
+            .push(closer)
+            .push(container(dropdown(s, id)).id(iced::widget::Id::new("strider-menubar-menu")));
     }
     for overlay in [
         dialogs::progress(s),

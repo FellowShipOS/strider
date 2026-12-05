@@ -5,6 +5,7 @@ version = "0.1.0"
 edition.workspace = true
 
 [dependencies]
+fellowship-focus.workspace = true
 fellowship-ipc.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 fellowship-theme.workspace = true
