@@ -2,8 +2,13 @@
 
 Strider keeps its own version, apart from FellowshipOS Desktop's.
 
-## Unreleased
+## 0.2.0 (2026-12-04)
 
+- **Shared focus, text editing menus & keyboard menus** (`5eb6bf3`): pinned
+  `fellowship-libs` `v0.6.0` and adopted `fellowship-focus` across editable
+  fields, dialogs, menubar menus, and context menus (right-click &
+  `Menu`/`Shift+F10` edit menu, per-field Undo/Redo, middle-click primary
+  paste, visible keyboard focus, and `Tab`/`Shift+Tab`/arrow menu stepping).
 - **Folder merge & conflict safety** (`c4ce2cc`): choosing *Merge* with *Apply
   to all* now auto-merges folders only and still prompts on conflicting files
   inside them instead of silently deleting them; replacing a file during a
