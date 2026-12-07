@@ -2,6 +2,14 @@
 
 Strider keeps its own version, apart from FellowshipOS Desktop's.
 
+## 0.4.0 (2026-12-07)
+
+- **Open With shows an app's chosen icon** (FellowshipOS Desktop RC1 G2):
+  an icon chosen for an app in Settings → Icons → App icons comes first,
+  through `open-with`. The list of apps is read again when the desktop's
+  look changes, so a new choice shows without pressing F5.
+- Pinned `fellowship-libs` `v0.9.0`.
+
 ## 0.3.0 (2026-12-07)
 
 - **The normal zoom follows Settings → Icons → Sizes** (FellowshipOS Desktop
