@@ -2,7 +2,7 @@
 
 Strider keeps its own version, apart from FellowshipOS Desktop's.
 
-## Unreleased
+## 0.3.0 (2026-12-07)
 
 - **The normal zoom follows Settings → Icons → Sizes** (FellowshipOS Desktop
   RC1 G1): a folder with no zoom of its own opens at 66 %, 100 % or 150 %
