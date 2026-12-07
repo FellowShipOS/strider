@@ -2,6 +2,16 @@
 
 Strider keeps its own version, apart from FellowshipOS Desktop's.
 
+## Unreleased
+
+- **The normal zoom follows Settings → Icons → Sizes** (FellowshipOS Desktop
+  RC1 G1): a folder with no zoom of its own opens at 66 %, 100 % or 150 %
+  (`files =` in `~/.config/fellowship/icons`) and changes as soon as the
+  setting does. The zoom button and Ctrl+0 go back to it. A folder's own zoom
+  is now kept as `zoom_step` and only when it differs from the normal one;
+  the old `zoom` key is still read, its step 3 meaning "the normal zoom".
+- Pinned `fellowship-libs` `v0.8.0`.
+
 ## 0.2.0 (2026-12-04)
 
 - **Shared focus, text editing menus & keyboard menus** (`5eb6bf3`): pinned

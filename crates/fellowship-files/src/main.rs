@@ -1054,7 +1054,7 @@ impl Files {
                 self.scroll_top()
             }
             Message::ZoomNormal => {
-                self.set_folder_prefs(|f| f.zoom = prefs::NORMAL_ZOOM);
+                self.set_folder_prefs(|f| f.zoom = prefs::normal_zoom());
                 self.scroll_top()
             }
             Message::SortBy(key) => {
@@ -1141,6 +1141,14 @@ impl Files {
                     // A new icon set (Settings → Icons) is read in again.
                     if fellowship_theme::icons::chain() != icons_before {
                         self.icons = icons::FileIcons::load();
+                    }
+                    // A new normal zoom (Settings → Icons → Sizes): a folder
+                    // with no zoom of its own changes to it now.
+                    let folder = self.prefs.folder(&self.dir);
+                    if folder != self.folder {
+                        let keep = self.selected_names();
+                        self.folder = folder;
+                        self.refilter(&keep);
                     }
                 }
                 if self.notice.as_ref().is_some_and(|(_, at)| at.elapsed().as_secs() >= 5) {
