@@ -8,15 +8,15 @@ edition = "2024"
 # Every git dependency is pinned by tag; Cargo.lock records the tag's commit
 # and builds use --locked (AGENTS.md, "Releases").
 [workspace.dependencies]
-fellowship-focus = { git = "https://github.com/slackerchris/fellowship-libs", tag = "v0.8.0" }
-fellowship-ipc = { git = "https://github.com/slackerchris/fellowship-libs", tag = "v0.8.0" }
-fellowship-theme = { git = "https://github.com/slackerchris/fellowship-libs", tag = "v0.8.0" }
-fellowship-util = { git = "https://github.com/slackerchris/fellowship-libs", tag = "v0.8.0" }
-natural-order = { git = "https://github.com/slackerchris/fellowship-libs", tag = "v0.8.0" }
-freedesktop-trash = { git = "https://github.com/slackerchris/fellowship-libs", tag = "v0.8.0" }
-freedesktop-thumbnails = { git = "https://github.com/slackerchris/fellowship-libs", tag = "v0.8.0" }
-open-with = { git = "https://github.com/slackerchris/fellowship-libs", tag = "v0.8.0" }
-strider-view = { git = "https://github.com/slackerchris/fellowship-libs", tag = "v0.8.0" }
+fellowship-focus = { git = "https://github.com/slackerchris/fellowship-libs", tag = "v0.9.0" }
+fellowship-ipc = { git = "https://github.com/slackerchris/fellowship-libs", tag = "v0.9.0" }
+fellowship-theme = { git = "https://github.com/slackerchris/fellowship-libs", tag = "v0.9.0" }
+fellowship-util = { git = "https://github.com/slackerchris/fellowship-libs", tag = "v0.9.0" }
+natural-order = { git = "https://github.com/slackerchris/fellowship-libs", tag = "v0.9.0" }
+freedesktop-trash = { git = "https://github.com/slackerchris/fellowship-libs", tag = "v0.9.0" }
+freedesktop-thumbnails = { git = "https://github.com/slackerchris/fellowship-libs", tag = "v0.9.0" }
+open-with = { git = "https://github.com/slackerchris/fellowship-libs", tag = "v0.9.0" }
+strider-view = { git = "https://github.com/slackerchris/fellowship-libs", tag = "v0.9.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tracing = "0.1"
