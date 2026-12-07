@@ -1142,6 +1142,9 @@ impl Files {
                     if fellowship_theme::icons::chain() != icons_before {
                         self.icons = icons::FileIcons::load();
                     }
+                    // A different icon chosen for an app (Settings → Icons →
+                    // App icons) shows in Open With: ask GIO for the apps again.
+                    self.apps.clear();
                     // A new normal zoom (Settings → Icons → Sizes): a folder
                     // with no zoom of its own changes to it now.
                     let folder = self.prefs.folder(&self.dir);
