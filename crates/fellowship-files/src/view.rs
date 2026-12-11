@@ -175,7 +175,7 @@ fn crumbs(dir: &Path) -> Vec<PathBuf> {
         return chain;
     }
     let home = places::home();
-    let stop = match places::gvfs_root(dir) {
+    let stop = match places::gvfs_root(dir).filter(|root| dir.starts_with(root)) {
         Some(root) => root,
         None if dir.starts_with(&home) => home,
         None => PathBuf::from("/"),

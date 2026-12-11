@@ -29,6 +29,8 @@ mod terminal;
 mod mime;
 mod nas;
 mod net;
+mod nfs;
+mod links;
 mod ops;
 mod perms;
 mod placeprops;
@@ -1163,14 +1165,16 @@ impl Files {
                 }
                 self.follow_bookmarks();
                 self.network_waited();
-                let on_gvfs_fuse = places::gvfs_root(&self.dir).is_some();
-                if !self.is_remote() && !on_gvfs_fuse && !self.searching() && folder::stamp(&self.dir) != self.stamp {
+                // Shares, GVfs's or NFS, aren't looked at from here: one whose
+                // server has gone would hold up the window.
+                let on_share = places::gvfs_root(&self.dir).is_some() || nfs::holds(&self.dir);
+                if !self.is_remote() && !on_share && !self.searching() && folder::stamp(&self.dir) != self.stamp {
                     return self.reload();
                 }
                 // A picture edited in place doesn't change its folder's stamp,
                 // so the ones in sight are looked at themselves (skip GVfs FUSE
                 // mounts so a vanished server can't freeze the UI thread).
-                if self.folder.view == ViewKind::Icons && !self.is_remote() && !on_gvfs_fuse {
+                if self.folder.view == ViewKind::Icons && !self.is_remote() && !on_share {
                     for i in view::items_in_sight(self) {
                         if !folder::thumbnailable(&self.visible[i]) {
                             continue;
@@ -1446,6 +1450,12 @@ fn window_size() -> Size {
 
 fn main() -> iced::Result {
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).init();
+    // At login and logout (`strider-network.service`), without a window.
+    if std::env::args().nth(1).as_deref() == Some("--tidy-network") {
+        links::tidy(std::env::args().nth(2).as_deref() == Some("all"));
+        return Ok(());
+    }
+    links::reload();
     let mut window = iced::window::Settings {
         size: window_size(),
         min_size: Some(Size::new(560.0, 360.0)),

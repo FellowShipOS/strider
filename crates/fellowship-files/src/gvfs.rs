@@ -121,6 +121,8 @@ pub enum Command {
     Launch { app: String, uris: Vec<String> },
     /// Open a file that isn't on disk in its usual app.
     OpenUri(String),
+    /// Look at what's connected again: an NFS share just was.
+    Devices,
     /// How big and how full a drive or share is (a path or a URI).
     FsInfo(String),
 }
@@ -219,7 +221,11 @@ fn watch(m: &gio::VolumeMonitor) {
     m.connect_volume_removed(|_, _| queue_devices());
     m.connect_volume_changed(|_, _| queue_devices());
     m.connect_mount_added(|_, _| queue_devices());
-    m.connect_mount_removed(|_, _| queue_devices());
+    m.connect_mount_removed(|_, _| {
+        // Disconnected, here or by another program: its folder goes too.
+        std::thread::spawn(|| crate::links::tidy(false));
+        queue_devices();
+    });
     m.connect_mount_changed(|_, _| queue_devices());
 }
 
@@ -313,6 +319,20 @@ fn devices(m: &gio::VolumeMonitor) -> Vec<Device> {
             out.push(from_mount(&mount));
         }
     }
+    // NFS shares connected here are ours to disconnect. GIO lists those in
+    // some places (as drives) and not in others.
+    let nfs = crate::nfs::devices();
+    crate::links::reload();
+    let links = crate::links::all();
+    for d in out.iter_mut().filter(|d| d.network) {
+        // Opened where it's shown, rather than in GVfs's own folder.
+        let link = d.root.as_ref().and_then(|root| links.iter().find(|l| l.target.as_ref().is_some_and(|t| t.starts_with(root))));
+        if let Some(l) = link {
+            d.root = Some(l.at.clone());
+        }
+    }
+    out.retain(|d| d.root.is_none() || !nfs.iter().any(|n| n.root == d.root));
+    out.extend(nfs);
     out
 }
 
@@ -482,6 +502,7 @@ fn handle(command: Command) {
                 emit(Event::Notice(format!("Couldn\u{2019}t open it: {}", e.message())));
             }
         }
+        Command::Devices => send_devices(),
         Command::FsInfo(target) => {
             glib::MainContext::ref_thread_default().spawn_local(async move {
                 let file = if target.starts_with('/') { gio::File::for_path(&target) } else { gio::File::for_uri(&target) };
@@ -665,6 +686,16 @@ async fn mount_device(req: u64, key: String) -> Event {
 
 /// Eject a drive, or disconnect a share. Returns what to tell the person.
 async fn eject(key: String) -> Option<String> {
+    if let Some(at) = key.strip_prefix(crate::nfs::KEY) {
+        let at = PathBuf::from(at);
+        let name = at.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        return match gio::spawn_blocking(move || crate::nfs::disconnect(&at)).await {
+            Ok(Ok(())) => Some(format!("\u{201c}{name}\u{201d} is disconnected.")),
+            Ok(Err(why)) if why.is_empty() => None,
+            Ok(Err(why)) => Some(why),
+            Err(_) => Some(format!("Couldn\u{2019}t disconnect \u{201c}{name}\u{201d}.")),
+        };
+    }
     let flags = gio::MountUnmountFlags::NONE;
     if let Some(volume) = find_volume(&key) {
         let name = volume.name().to_string();
@@ -685,6 +716,7 @@ async fn eject(key: String) -> Option<String> {
     }
     let mount = find_mount(&key)?;
     let name = mount.name().to_string();
+    let root = mount.root().path();
     let op = new_op(&key);
     let done = if mount.can_eject() {
         mount.eject_with_operation_future(flags, Some(&op)).await
@@ -693,7 +725,12 @@ async fn eject(key: String) -> Option<String> {
     };
     mounted(&op);
     Some(match done {
-        Ok(()) => format!("\u{201c}{name}\u{201d} is disconnected."),
+        Ok(()) => {
+            if let Some(root) = root {
+                crate::links::forget(|l| l.target.as_ref().is_some_and(|t| t.starts_with(&root)));
+            }
+            format!("\u{201c}{name}\u{201d} is disconnected.")
+        }
         Err(e) if e.matches(gio::IOErrorEnum::FailedHandled) => return None,
         Err(e) => format!("Couldn\u{2019}t disconnect \u{201c}{name}\u{201d}: {}", e.message()),
     })

@@ -479,54 +479,53 @@ pub fn question(s: &Files) -> Option<Element<'_, Message>> {
     Some(modal(body.into(), 520.0))
 }
 
-/// Old Nautilus's "Connect to Server".
+/// Old Nautilus's "Connect to Server", with one form for every kind of
+/// server: a field a kind doesn't use is grayed out and says why.
 pub fn connect(s: &Files) -> Option<Element<'_, Message>> {
     let f = s.connect.as_ref()?;
-    let field = |label: &'static str, value: &str, which: Field| {
-        row![
-            text(label).size(px(13.0)).width(px(110.0)),
-            text_input("", value).on_input(move |v| Message::Net(Net::ConnectField(which, v))).on_submit(Message::Net(Net::ConnectSubmit)).style(style::location_input).padding([5, 8]).size(px(14.0)),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center)
+    let service = f.service;
+    let label = |words: &'static str| text(words).size(px(13.0)).width(px(110.0));
+    let input = |hint: &'static str, value: &str, which: Field| {
+        text_input(hint, value).on_input(move |v| Message::Net(Net::ConnectField(which, v))).on_submit(Message::Net(Net::ConnectSubmit)).style(style::location_input).padding([5, 8]).size(px(14.0))
     };
+    let off = |why: &'static str| text_input(why, "").style(style::input_off).padding([5, 8]).size(px(14.0));
+    // What was typed for another kind is kept, not shown, while it's off.
+    let maybe = |no: Option<&'static str>, hint: &'static str, value: &str, which: Field| match no {
+        Some(why) => off(why),
+        None => input(hint, value, which),
+    };
+    let version: Element<'_, Message> = match service.no_version() {
+        Some(why) => off(why).into(),
+        None => pick_list(crate::nfs::Version::ALL, Some(f.nfs_version), |v| Message::Net(Net::ConnectVersion(v))).text_size(px(13.0)).padding([5, 8]).into(),
+    };
+    let webdav = service == Service::WebDav;
+    let secure = checkbox(webdav && !f.plain)
+        .label(if webdav { "Secure connection (HTTPS)" } else { "Secure connection (HTTPS): only for WebDAV" })
+        .on_toggle_maybe(webdav.then_some(|v| Message::Net(Net::ConnectSecure(v))))
+        .style(move |t: &iced::Theme, status| {
+            let usual = iced::widget::checkbox::primary(t, status);
+            let faint = style::mix(style::c(style::colours().muted), style::c(style::colours().surface), 0.35);
+            iced::widget::checkbox::Style { text_color: if webdav { usual.text_color } else { Some(faint) }, ..usual }
+        })
+        .size(16)
+        .text_size(px(13.0));
+    let browse = button(text("Browse\u{2026}").size(px(13.0))).padding([5, 12]).style(style::crumb(false)).on_press(Message::Net(Net::ConnectBrowse));
+    let field = |words: &'static str, what: Element<'static, Message>| row![label(words), what].spacing(10).align_y(Alignment::Center);
+    let user_hint = if service == Service::Ftp { "Leave empty for a public server" } else { "" };
     let mut body = column![
         text("Connect to Server").size(px(18.0)),
-        row![text("Service type").size(px(13.0)).width(px(110.0)), pick_list(Service::ALL, Some(f.service), |v| Message::Net(Net::ConnectService(v))).text_size(px(13.0)).padding([4, 8])]
-            .spacing(10)
-            .align_y(Alignment::Center),
+        field("Service type", pick_list(Service::ALL, Some(service), |v| Message::Net(Net::ConnectService(v))).text_size(px(13.0)).padding([4, 8]).width(px(185.0)).into()),
+        field("Server", input("nas.local", &f.server, Field::Server).id(crate::net::CONNECT_SERVER_ID).into()),
+        field("Remote folder", input(service.remote_hint(), &f.remote, Field::Remote).into()),
+        row![label("Mount at"), input("A folder on this computer", &f.mount_at, Field::MountAt), browse].spacing(10).align_y(Alignment::Center),
+        field("User name", maybe(service.no_user(), user_hint, &f.user, Field::User).into()),
+        text("Options").size(px(13.0)).style(style::heading),
+        field("Domain", maybe(service.no_domain(), "", &f.domain, Field::Domain).into()),
+        field("Port", maybe(service.no_port(), "", &f.port, Field::Port).into()),
+        row![label("NFS version"), version].spacing(10).align_y(Alignment::Center),
+        secure,
     ]
     .spacing(10);
-    if f.service == Service::Custom {
-        body = body.push(field("Location", &f.location, Field::Location));
-    } else {
-        body = body.push(
-            row![
-                text("Server").size(px(13.0)).width(px(110.0)),
-                text_input("nas.local", &f.server)
-                    .id(crate::net::CONNECT_SERVER_ID)
-                    .on_input(|v| Message::Net(Net::ConnectField(Field::Server, v)))
-                    .on_submit(Message::Net(Net::ConnectSubmit))
-                    .style(style::location_input)
-                    .padding([5, 8])
-                    .size(px(14.0)),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-        );
-        body = body.push(text("Optional information").size(px(13.0)).style(style::heading));
-        body = body.push(field("Port", &f.port, Field::Port));
-        if f.service == Service::Windows {
-            body = body.push(field("Share", &f.share, Field::Share));
-        }
-        body = body.push(field("Folder", &f.folder, Field::Folder));
-        if f.service.asks_user() {
-            body = body.push(field("User name", &f.user, Field::User));
-        }
-        if f.service == Service::Windows {
-            body = body.push(field("Domain name", &f.domain, Field::Domain));
-        }
-    }
     if let Some(why) = &f.error {
         body = body.push(text(why.clone()).size(px(13.0)).style(iced::widget::text::danger));
     }
@@ -534,10 +533,12 @@ pub fn connect(s: &Files) -> Option<Element<'_, Message>> {
     // Bookmarks menu from then on, and connects again from there.
     body = body.push(checkbox(f.bookmark).label("Add bookmark").on_toggle(|v| Message::Net(Net::ConnectBookmark(v))).size(16).text_size(px(13.0)));
     if f.bookmark {
-        body = body.push(field("Bookmark name", &f.bookmark_name, Field::BookmarkName));
+        body = body.push(field("Bookmark name", input("", &f.bookmark_name, Field::BookmarkName).into()));
     }
     body = body.push(row![space().width(Length::Fill), secondary("Cancel", Message::Net(Net::ConnectCancel)), primary("Connect", Message::Net(Net::ConnectSubmit))].spacing(10));
-    Some(modal(body.into(), 520.0))
+    // In a small window, the form scrolls.
+    let room = (s.height - 110.0).max(200.0);
+    Some(modal(container(scrollable(container(body).padding(iced::Padding { right: 12.0, ..Default::default() }))).max_height(room).into(), 520.0))
 }
 
 /// Edit Bookmarks (Ctrl+B): the list on the left, the chosen one's name and

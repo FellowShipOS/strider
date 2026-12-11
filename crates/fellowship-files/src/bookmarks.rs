@@ -126,6 +126,9 @@ pub fn for_place(dir: &Path) -> Bookmark {
     if let Some(uri) = places::gvfs_uri(dir) {
         return Bookmark { uri, label: Some(crate::view::folder_name(dir)) };
     }
+    if let Some(uri) = crate::nfs::uri_of(dir) {
+        return Bookmark { uri, label: Some(crate::view::folder_name(dir)) };
+    }
     Bookmark { uri: file_uri(dir), label: None }
 }
 

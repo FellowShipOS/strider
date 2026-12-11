@@ -3882,6 +3882,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "strider-nfs"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "strider-view"
 version = "0.9.0"
 source = "git+https://github.com/FellowShipOS/fellowship-libs?tag=v0.9.0#dfcd2caf4bff4bee679b35072c2d9f5aae0c9095"

@@ -4,6 +4,19 @@ Strider keeps its own version, apart from FellowshipOS Desktop's.
 
 ## Unreleased
 
+- **One Connect to Server for every kind of share**: Windows share, NFS, SSH,
+  FTP and WebDAV ask the same things — server, remote folder, the folder here
+  it shows in (Mount at, with Browse…) and user name — with what a kind
+  doesn't use grayed out and why. Each shows in `~/Network/NAME` unless
+  another folder is chosen; disconnecting or logging out clears it. Custom
+  Location is gone: the location bar (Ctrl+L) takes a full address. Public
+  FTP is FTP with no user name.
+- **NFS**: versions 4 and 3 (or Automatic). Linux mounts it, through a small
+  root helper (`strider-nfs-helper`) that takes only NFS, only at
+  `/media/you/NAME` or an empty folder of your own, always `nosuid,nodev`.
+  Whoever is signed in at the computer needs no password; anyone else needs
+  an administrator's. `nfs://` addresses work in the location bar and as
+  bookmarks. Packages need `nfs-common` and `pkexec`.
 - **Connect to Server says why it failed**: a wrong folder, share or server
   brings the dialog back as it was filled in, with the reason in it. It used
   to close at once and leave the reason in the status bar for five seconds.

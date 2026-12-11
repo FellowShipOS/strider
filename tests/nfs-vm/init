@@ -1,0 +1,65 @@
+#!/bin/bash
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev; mount -t tmpfs run /run; mount -t tmpfs tmp /tmp; chmod 1777 /tmp
+mount --make-rshared /
+ip link set lo up; echo "127.0.0.1 localhost nas.local vm" >/etc/hosts; hostname vm; chown -R 1000:1000 /home/chris; chown -R 1001:1001 /home/sam; chown -R statd:nogroup /var/lib/nfs/sm /var/lib/nfs/sm.bak /var/lib/nfs/state /var/lib/nfs; chown statd /var/lib/nfs
+mount -t tmpfs srv /srv; mkdir -p /srv/media /srv/private /var/lib/nfs/v4recovery; chmod 777 /srv/media; echo hello >/srv/media/hello.txt
+cp /usr/bin/id /srv/media/suid; chmod 4755 /srv/media/suid
+echo '/srv/media 127.0.0.0/8(rw,sync,no_subtree_check,fsid=1,no_root_squash)
+/srv/private 10.9.9.9(rw,fsid=2)' >/etc/exports
+modprobe nfsd; modprobe nfs; modprobe nfsv3; modprobe nfsv4; mount -t nfsd nfsd /proc/fs/nfsd; mkdir -p /run/rpc_pipefs; mount -t rpc_pipefs r /run/rpc_pipefs
+rpcbind; exportfs -ra; rpc.statd; sleep 1
+serve(){ rpc.nfsd 0; pkill rpc.mountd; rpc.mountd; echo 1 >/proc/sys/kernel/printk; rpc.nfsd -G 5 "$@" 4; sleep 1; echo "--- server: $* [$(cat /proc/fs/nfsd/versions)]"; }
+H=/usr/libexec/strider-nfs-helper; export PKEXEC_UID=1000; N=0;F=0
+t(){ d=$1; want=$2; shift 2; N=$((N+1)); out=$("$@" 2>&1); rc=$?; if { [ $want = ok ] && [ $rc = 0 ]; } || { [ $want = no ] && [ $rc != 0 ]; }; then echo "ok: $d ${out:+=> $out}"; else F=$((F+1)); echo "FAIL: $d rc=$rc => $out"; fi; }
+opts(){ grep " $1 " /proc/self/mountinfo; }
+M=/media/chris/media
+serve -V 3 -V 4
+t "auto" ok $H mount nas.local /srv/media $M auto
+opts $M; t "chris reads" ok runuser -u chris -- cat $M/hello.txt; t "chris writes" ok runuser -u chris -- touch $M/new
+t "suid ignored" ok sh -c "opts=\$(grep ' $M ' /proc/self/mountinfo); echo \$opts | grep -q nosuid,nodev; echo \$opts|grep -q vers=4"
+t "only one mount left" ok sh -c "[ \$(grep -c 'nas.local:/srv/media' /proc/self/mountinfo) = 1 ]"
+t "second at same place refused" no $H mount nas.local /srv/media $M auto
+t "sam can't disconnect" no env PKEXEC_UID=1001 $H unmount $M
+runuser -u chris -- sh -c "cd $M; exec sleep 30" & sleep .5; t "busy refused" no $H unmount $M; pkill sleep; sleep .3
+t "disconnect" ok $H unmount $M; t "folder gone" ok sh -c "[ ! -e $M ]"; t "list empty" ok sh -c "[ ! -s /run/strider-nfs/mounts ]"
+t "again refused" no $H unmount $M
+for v in 4 3; do t "force $v" ok $H mount nas.local /srv/media $M $v; opts $M | grep -o "vers=[0-9.]*"; t "lock $v" ok runuser -u chris -- flock -n $M/new true; pgrep -a statd; t "off" ok $H unmount $M; done
+t "wrong path" no $H mount nas.local /srv/nope $M auto; t "wrong path 3" no $H mount nas.local /srv/nope $M 3
+t "denied" no $H mount nas.local /srv/private $M 3
+t "no host" no $H mount nosuch.invalid /x $M auto
+t "leaves no folder" ok sh -c "[ ! -e $M ]"; t "no stages" ok sh -c "[ -z \"\$(ls /run/strider-nfs/staging)\" ]"
+runuser -u chris -- mkdir -p "/home/chris/My Films" /home/chris/full; runuser -u chris -- touch /home/chris/full/x; runuser -u chris -- ln -s /etc /home/chris/link
+t "own folder with space" ok $H mount nas.local /srv/media "/home/chris/My Films" auto; t "off" ok $H unmount "/home/chris/My Films"; t "own folder kept" ok test -d "/home/chris/My Films"
+t "full refused" no $H mount nas.local /srv/media /home/chris/full auto
+t "/etc refused" no $H mount nas.local /srv/media /etc auto
+mkdir /opt/e; t "root's empty refused" no $H mount nas.local /srv/media /opt/e auto
+t "sam's refused" no $H mount nas.local /srv/media /home/sam auto
+t "link refused" no $H mount nas.local /srv/media /home/chris/link/x auto
+t "missing refused" no $H mount nas.local /srv/media /home/chris/nope auto
+t "sam's media refused" no $H mount nas.local /srv/media /media/sam/x auto
+t "dotdot refused" no $H mount nas.local /srv/media /media/chris/../../etc auto
+t "option refused" no $H mount nas.local,exec /srv/media $M auto
+mount -t tmpfs o /home/chris/full; echo "1000	/home/chris/full" >>/run/strider-nfs/mounts; t "other fs not unmounted" no $H unmount /home/chris/full; umount /home/chris/full
+rm -rf /home/chris/d; runuser -u chris -- mkdir -p /home/chris/d/m; t "mount d/m" ok $H mount nas.local /srv/media /home/chris/d/m auto
+t "detached of link swap" ok $H unmount /home/chris/d/m
+t "non-root refused" no runuser -u chris -- $H mount nas.local /srv/media $M auto
+t "logout through pkexec refused" no $H logout 1000
+$H mount nas.local /srv/media $M auto; PKEXEC_UID=1001 $H mount nas.local /srv/media /media/sam/s auto
+runuser -u chris -- sh -c "cd $M; exec sleep 30" & sleep .5
+t "logout, in use" ok env -u PKEXEC_UID $H logout 1000; pkill sleep
+t "theirs gone, sam's kept" ok sh -c "! grep -q ' $M ' /proc/self/mountinfo && grep -q ' /media/sam/s ' /proc/self/mountinfo && [ ! -e $M ]"
+t "sam's logout" ok env -u PKEXEC_UID $H logout 1001
+t "nothing recorded" ok sh -c "[ ! -s /run/strider-nfs/mounts ]"
+# swap the folder for a link while mounting: must never land in /etc
+runuser -u chris -- sh -c 'cd /home/chris; while :; do rmdir r 2>/dev/null; ln -s /etc/cron.d r 2>/dev/null; rm -f r 2>/dev/null; mkdir r 2>/dev/null; done' & L=$!
+for i in $(seq 25); do $H mount nas.local /srv/media /home/chris/r auto >/dev/null 2>&1 && $H unmount /home/chris/r >/dev/null 2>&1; done; pkill -P $L; kill $L; pkill -u chris
+t "race never reached /etc" ok sh -c "! grep -q ' /etc' /proc/self/mountinfo"
+serve -V 3 -N 4
+t "auto falls back to 3" ok $H mount nas.local /srv/media $M auto; opts $M | grep -o "vers=[0-9.]*"; t off ok $H unmount $M; t "4 on 3-only" no $H mount nas.local /srv/media $M 4
+serve -N 3 -V 4
+t "auto on 4-only" ok $H mount nas.local /srv/media $M auto; t off ok $H unmount $M; t "3 on 4-only" no $H mount nas.local /srv/media $M 3
+rpc.nfsd 0; sleep 1; t "server off" no $H mount nas.local /srv/media $M auto
+t "silent server" no timeout 80 $H mount 192.0.2.1 /x $M auto
+xmllint --noout --nonet /p.policy || F=$((F+1))
+echo "DONE $N run, $F failed"; sleep 1; echo o >/proc/sysrq-trigger; sleep 5

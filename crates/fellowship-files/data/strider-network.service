@@ -1,0 +1,13 @@
+# Network shares end at logout; the folders in ~/Network that showed them go
+# too. At login, clears what a crash or a power cut left.
+[Unit]
+Description=Strider's network folders
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=-/usr/bin/fellowship-files --tidy-network
+ExecStop=-/usr/bin/fellowship-files --tidy-network all
+
+[Install]
+WantedBy=default.target

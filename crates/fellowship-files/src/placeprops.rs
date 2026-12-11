@@ -47,6 +47,7 @@ fn from_device(d: &Device) -> PlaceProps {
             Some("sftp") => "SSH (SFTP) server",
             Some("ftp" | "ftps") => "FTP server",
             Some("dav" | "davs") => "WebDAV share",
+            Some("nfs") => "NFS share",
             _ => "Network share",
         }
     } else if d.can_eject {
@@ -55,7 +56,7 @@ fn from_device(d: &Device) -> PlaceProps {
         "Drive"
     };
     let location = match (&d.root, &d.uri) {
-        (_, Some(uri)) if d.network => uri.clone(),
+        (_, Some(uri)) if d.network => uri.split('?').next().unwrap_or(uri).to_string(),
         (Some(root), _) => root.display().to_string(),
         _ => "Not opened yet".into(),
     };

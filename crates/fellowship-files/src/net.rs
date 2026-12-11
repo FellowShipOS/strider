@@ -11,7 +11,8 @@ use iced::Task;
 
 use crate::folder::{Count, Entry};
 use crate::gvfs::{self, Command, Device, PasswordReply};
-use crate::{Files, Message, mime, nas, places};
+use crate::links::Link;
+use crate::{Files, Message, links, mime, nas, nfs, places};
 
 /// How arriving somewhere changes Back and Forward.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +45,13 @@ pub enum Net {
     ConnectSubmit,
     ConnectCancel,
     ConnectBookmark(bool),
+    ConnectVersion(nfs::Version),
+    ConnectSecure(bool),
+    /// Choose the folder an NFS share goes on.
+    ConnectBrowse,
+    ConnectBrowsed(Result<Option<PathBuf>, String>),
+    /// An NFS share connected, or why it didn't.
+    Nfs(u64, String, Result<PathBuf, String>),
     /// Properties of a drive or share.
     Properties(crate::placeprops::Of),
     ClosePlaceProps,
@@ -64,48 +72,57 @@ pub struct Question {
     pub choices: Vec<String>,
 }
 
-/// Old Nautilus's "Connect to Server" choices.
+/// What Connect to Server connects to. The form is the same for all of them
+/// (Chris, 2026-12-10); what one doesn't use is grayed out, with why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Service {
-    PublicFtp,
-    Ftp,
-    Ssh,
     #[default]
     Windows,
+    Nfs,
+    Ssh,
+    Ftp,
     WebDav,
-    SecureWebDav,
-    Custom,
 }
 
 impl Service {
-    pub const ALL: [Service; 7] = [Service::PublicFtp, Service::Ftp, Service::Ssh, Service::Windows, Service::WebDav, Service::SecureWebDav, Service::Custom];
+    pub const ALL: [Service; 5] = [Service::Windows, Service::Nfs, Service::Ssh, Service::Ftp, Service::WebDav];
 
-    fn scheme(self) -> &'static str {
-        match self {
-            Service::PublicFtp | Service::Ftp => "ftp",
-            Service::Ssh => "sftp",
-            Service::Windows => "smb",
-            Service::WebDav => "dav",
-            Service::SecureWebDav => "davs",
-            Service::Custom => "",
-        }
+    /// Why it has no user name, or none.
+    pub fn no_user(self) -> Option<&'static str> {
+        (self == Service::Nfs).then_some("NFS goes by this computer\u{2019}s address instead")
     }
 
-    pub fn asks_user(self) -> bool {
-        !matches!(self, Service::PublicFtp | Service::Custom)
+    pub fn no_port(self) -> Option<&'static str> {
+        (self == Service::Nfs).then_some("NFS finds its own")
+    }
+
+    pub fn no_domain(self) -> Option<&'static str> {
+        (self != Service::Windows).then_some("Only for Windows shares")
+    }
+
+    pub fn no_version(self) -> Option<&'static str> {
+        (self != Service::Nfs).then_some("Only for NFS")
+    }
+
+    pub fn remote_hint(self) -> &'static str {
+        match self {
+            Service::Windows => "data",
+            Service::Nfs => "/mnt/tank/media",
+            Service::Ssh => "/home/chris",
+            Service::Ftp => "/pub",
+            Service::WebDav => "/remote.php/webdav",
+        }
     }
 }
 
 impl std::fmt::Display for Service {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Service::PublicFtp => "Public FTP",
-            Service::Ftp => "FTP (with login)",
-            Service::Ssh => "SSH",
             Service::Windows => "Windows share",
-            Service::WebDav => "WebDAV (HTTP)",
-            Service::SecureWebDav => "Secure WebDAV (HTTPS)",
-            Service::Custom => "Custom Location",
+            Service::Nfs => "NFS",
+            Service::Ssh => "SSH",
+            Service::Ftp => "FTP",
+            Service::WebDav => "WebDAV",
         })
     }
 }
@@ -114,11 +131,10 @@ impl std::fmt::Display for Service {
 pub enum Field {
     Server,
     Port,
-    Share,
-    Folder,
+    Remote,
     User,
     Domain,
-    Location,
+    MountAt,
     BookmarkName,
 }
 
@@ -127,11 +143,17 @@ pub struct ConnectForm {
     pub service: Service,
     pub server: String,
     pub port: String,
-    pub share: String,
-    pub folder: String,
+    /// The share, or the folder on the server.
+    pub remote: String,
     pub user: String,
     pub domain: String,
-    pub location: String,
+    /// WebDAV without HTTPS.
+    pub plain: bool,
+    /// The folder here that it shows in, and whether somebody chose it
+    /// rather than its following the remote folder's name.
+    pub mount_at: String,
+    pub mount_chosen: bool,
+    pub nfs_version: nfs::Version,
     pub error: Option<String>,
     /// "Add bookmark": once connected, the share joins the bookmarks.
     pub bookmark: bool,
@@ -150,7 +172,41 @@ fn escape(part: &str) -> String {
     out
 }
 
+/// `~/Network/data` rather than `/home/chris/Network/data`.
+fn short(path: &Path) -> String {
+    match path.strip_prefix(places::home()) {
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => path.display().to_string(),
+    }
+}
+
 impl ConnectForm {
+    /// The last part of the remote folder, or else the server.
+    fn name(&self) -> &str {
+        self.remote.split('/').map(str::trim).rfind(|p| !p.is_empty()).unwrap_or(self.server.trim())
+    }
+
+    /// Mount at follows the remote folder's name until somebody changes it.
+    fn follow(&mut self) {
+        if !self.mount_chosen {
+            let name = self.name();
+            self.mount_at = if name.is_empty() { String::new() } else { short(&links::usual_place(name, self.server.trim())) };
+        }
+    }
+
+    /// The folder somebody chose for it.
+    fn chosen_place(&self) -> Result<Option<PathBuf>, String> {
+        let typed = self.mount_at.trim();
+        if !self.mount_chosen || typed.is_empty() {
+            return Ok(None);
+        }
+        let at = match typed.strip_prefix("~/") {
+            Some(rest) => places::home().join(rest),
+            None => PathBuf::from(typed.trim_end_matches('/')),
+        };
+        if at.is_absolute() { Ok(Some(at)) } else { Err("Mount at is a full path, such as ~/Network/films.".into()) }
+    }
+
     /// The same answers, with why they didn't work.
     fn failed(mut self, why: &str) -> Self {
         self.error = Some(why.to_string());
@@ -159,13 +215,18 @@ impl ConnectForm {
 
     /// The location the form describes: `smb://WORKGROUP;chris@nas/media/`.
     pub fn uri(&self) -> Result<String, String> {
-        if self.service == Service::Custom {
-            let typed = self.location.trim();
-            return if typed.contains("://") { Ok(typed.to_string()) } else { Err("Type a location such as smb://server/share.".into()) };
-        }
         let server = self.server.trim();
         if server.is_empty() {
             return Err("Type the server\u{2019}s name or address.".into());
+        }
+        let at = self.chosen_place()?;
+        let remote = || self.remote.split('/').map(str::trim).filter(|p| !p.is_empty());
+        if self.service == Service::Nfs {
+            if self.remote.trim().is_empty() {
+                return Err("Type the remote folder: the path the server shares, such as /mnt/tank/media.".into());
+            }
+            let path = format!("/{}", remote().collect::<Vec<_>>().join("/"));
+            return Ok(nfs::Share { server: server.to_string(), path, at, version: self.nfs_version }.uri());
         }
         let port = self.port.trim();
         if !port.is_empty() && port.parse::<u16>().is_err() {
@@ -173,7 +234,7 @@ impl ConnectForm {
         }
         let mut who = String::new();
         let user = self.user.trim();
-        if self.service.asks_user() && !user.is_empty() {
+        if !user.is_empty() {
             if self.service == Service::Windows && !self.domain.trim().is_empty() {
                 who.push_str(&escape(self.domain.trim()));
                 who.push(';');
@@ -182,18 +243,21 @@ impl ConnectForm {
             who.push('@');
         }
         let host = if server.contains(':') && !server.starts_with('[') { format!("[{server}]") } else { server.to_string() };
-        let mut uri = format!("{}://{who}{host}", self.service.scheme());
+        let scheme = match self.service {
+            Service::Windows => "smb",
+            Service::Nfs => "nfs",
+            Service::Ssh => "sftp",
+            Service::Ftp => "ftp",
+            Service::WebDav if self.plain => "dav",
+            Service::WebDav => "davs",
+        };
+        let mut uri = format!("{scheme}://{who}{host}");
         if !port.is_empty() {
             uri.push(':');
             uri.push_str(port);
         }
         uri.push('/');
-        let mut parts: Vec<&str> = Vec::new();
-        if self.service == Service::Windows {
-            parts.extend(self.share.split('/').filter(|p| !p.is_empty()));
-        }
-        parts.extend(self.folder.split('/').filter(|p| !p.is_empty()));
-        for p in parts {
+        for p in remote() {
             uri.push_str(&escape(p));
             uri.push('/');
         }
@@ -249,6 +313,21 @@ impl Files {
         self.pending = Some((req, dir, hist));
         match uri.strip_prefix(places::VOLUME) {
             Some(key) => self.gio.send(Command::MountDevice { req, key: format!("volume:{key}") }),
+            None if uri.starts_with(nfs::SCHEME) => {
+                return Task::future(async move {
+                    let (tx, rx) = iced::futures::channel::oneshot::channel();
+                    let asked = uri.clone();
+                    std::thread::spawn(move || {
+                        let done = match nfs::Share::parse(&asked) {
+                            Some(share) => share.connect(),
+                            None => Err(format!("\u{201c}{asked}\u{201d} isn\u{2019}t an NFS share\u{2019}s address.")),
+                        };
+                        let _ = tx.send(done);
+                    });
+                    let done = rx.await.unwrap_or_else(|_| Err("The NFS share couldn\u{2019}t be connected.".into()));
+                    Message::Net(Net::Nfs(req, uri, done))
+                });
+            }
             None => {
                 if uri == places::NETWORK {
                     // Show the NAS machines at once; GIO's list of other
@@ -411,15 +490,20 @@ impl Files {
                     let slot = match field {
                         Field::Server => &mut f.server,
                         Field::Port => &mut f.port,
-                        Field::Share => &mut f.share,
-                        Field::Folder => &mut f.folder,
+                        Field::Remote => &mut f.remote,
                         Field::User => &mut f.user,
                         Field::Domain => &mut f.domain,
-                        Field::Location => &mut f.location,
+                        Field::MountAt => &mut f.mount_at,
                         Field::BookmarkName => &mut f.bookmark_name,
                     };
                     *slot = v;
                     f.error = None;
+                    if field == Field::MountAt {
+                        // Emptied, it follows the share again.
+                        f.mount_chosen = !f.mount_at.is_empty();
+                    } else if matches!(field, Field::Server | Field::Remote) {
+                        f.follow();
+                    }
                 }
                 Task::none()
             }
@@ -432,7 +516,7 @@ impl Files {
                             label: Some(f.bookmark_name.trim().to_string()).filter(|n| !n.is_empty()),
                         });
                         let form = self.connect.take();
-                        self.notice(format!("Connecting to {uri}\u{2026}"));
+                        self.notice(format!("Connecting to {}\u{2026}", uri.split('?').next().unwrap_or(&uri)));
                         let task = self.go(PathBuf::from(uri));
                         // Bookmarked once the share has opened, so a typo
                         // doesn't leave a bookmark that goes nowhere.
@@ -451,6 +535,41 @@ impl Files {
                         Task::none()
                     }
                 }
+            }
+            Net::Nfs(req, uri, done) => {
+                self.gio.send(Command::Devices);
+                self.gio_event(match done {
+                    Ok(path) => gvfs::Event::Local { req, path },
+                    Err(why) => gvfs::Event::Failed { req, uri, why },
+                })
+            }
+            Net::ConnectVersion(v) => {
+                if let Some(f) = &mut self.connect {
+                    f.nfs_version = v;
+                    f.error = None;
+                }
+                Task::none()
+            }
+            Net::ConnectSecure(on) => {
+                if let Some(f) = &mut self.connect {
+                    f.plain = !on;
+                }
+                Task::none()
+            }
+            Net::ConnectBrowse => Task::perform(nfs::choose_folder(), |got| Message::Net(Net::ConnectBrowsed(got))),
+            Net::ConnectBrowsed(got) => {
+                if let Some(f) = &mut self.connect {
+                    match got {
+                        Ok(Some(path)) => {
+                            f.mount_at = short(&path);
+                            f.mount_chosen = true;
+                            f.error = None;
+                        }
+                        Ok(None) => {}
+                        Err(why) => f.error = Some(why),
+                    }
+                }
+                Task::none()
             }
             Net::ConnectCancel => {
                 self.connect = None;
@@ -494,6 +613,14 @@ impl Files {
                 let Some((asked, hist)) = self.take_pending(req) else {
                     self.take_connecting(req);
                     return Task::none();
+                };
+                let path = match self.place_share(req, &asked, path) {
+                    Ok(path) => path,
+                    Err(why) => {
+                        self.forget_bookmark(req);
+                        self.connect_failed(req, &why);
+                        return Task::none();
+                    }
                 };
                 let task = self.visit(path.clone(), hist);
                 // Mounted, but the folder may still refuse to be read.
@@ -594,6 +721,60 @@ impl Files {
         }
     }
 
+    /// The folder a share GVfs opened shows in (`links`): the one chosen in
+    /// Connect to Server, now or before, else `~/Network/NAME`.
+    fn place_share(&self, req: u64, asked: &Path, path: PathBuf) -> Result<PathBuf, String> {
+        let Some(root) = places::gvfs_root(&path) else { return Ok(path) };
+        links::reload();
+        let form = self.connecting.as_ref().filter(|(r, _)| *r == req).map(|(_, f)| f);
+        let asked = asked.to_string_lossy();
+        let chosen = match form {
+            Some(f) => f.chosen_place()?,
+            None => links::chosen(&asked).filter(|at| at.is_absolute()),
+        };
+        let under = |at: &Path, target: &Path| path.strip_prefix(target).map(|rest| if rest.as_os_str().is_empty() { at.to_path_buf() } else { at.join(rest) }).unwrap_or_else(|_| path.clone());
+        if let Some(at) = chosen {
+            return match links::add(&at, &path) {
+                Ok(()) => {
+                    if form.is_some() {
+                        links::remember(&asked, Some(&at));
+                    }
+                    Ok(at)
+                }
+                Err(why) if form.is_some() => Err(why),
+                Err(why) => {
+                    tracing::warn!("{why}");
+                    Ok(path)
+                }
+            };
+        }
+        if form.is_some() {
+            links::remember(&asked, None);
+        }
+        // The folder asked for in the dialog; browsing, the whole share.
+        let target = if form.is_some() { path.clone() } else { root.clone() };
+        let have = links::all().into_iter().find(|l| l.target.as_ref().is_some_and(|t| if form.is_some() { *t == target } else { path.starts_with(t) }));
+        if let Some(Link { at, target: Some(t), .. }) = have {
+            if links::add(&at, &t).is_ok() {
+                return Ok(under(&at, &t));
+            }
+        }
+        let label = places::gvfs_label(&root.file_name().unwrap_or_default().to_string_lossy());
+        let (share, server) = label.split_once(" on ").unwrap_or((&label, &label));
+        let name = match target.file_name() {
+            Some(n) if target != root => n.to_string_lossy().into_owned(),
+            _ => share.to_string(),
+        };
+        let at = links::usual_place(&name, server);
+        match links::add(&at, &target) {
+            Ok(()) => Ok(under(&at, &target)),
+            Err(why) => {
+                tracing::warn!("{why}");
+                Ok(path)
+            }
+        }
+    }
+
     /// The Connect to Server form this request came from, if it did.
     fn take_connecting(&mut self, req: u64) -> Option<ConnectForm> {
         self.connecting.take_if(|(r, _)| *r == req).map(|(_, form)| form)
@@ -665,35 +846,60 @@ mod tests {
     #[test]
     fn connect_builds_locations() {
         let mut f = form(Service::Windows);
-        f.share = "Media".into();
-        f.folder = "Films/2024".into();
+        f.remote = "Media/Films/2024".into();
         f.user = "chris".into();
         f.domain = "HOME".into();
         assert_eq!(f.uri().unwrap(), "smb://HOME;chris@nas.local/Media/Films/2024/");
-        let mut f = form(Service::Ssh);
+        // The same answers for another kind: what it doesn't use is left out.
+        f.service = Service::Nfs;
+        assert_eq!(f.uri().unwrap(), "nfs://nas.local/Media/Films/2024");
+        f.service = Service::Ssh;
         f.port = "2222".into();
-        f.user = "me".into();
-        assert_eq!(f.uri().unwrap(), "sftp://me@nas.local:2222/");
-        let mut f = form(Service::PublicFtp);
-        f.user = "ignored".into();
+        assert_eq!(f.uri().unwrap(), "sftp://chris@nas.local:2222/Media/Films/2024/");
+        let f = form(Service::Ftp);
         assert_eq!(f.uri().unwrap(), "ftp://nas.local/");
         let mut f = form(Service::WebDav);
-        f.folder = "My Files".into();
+        f.remote = "/My Files/".into();
+        assert_eq!(f.uri().unwrap(), "davs://nas.local/My%20Files/");
+        f.plain = true;
         assert_eq!(f.uri().unwrap(), "dav://nas.local/My%20Files/");
-        let mut f = form(Service::SecureWebDav);
         f.port = "eighty".into();
         assert!(f.uri().is_err());
-        assert!(form(Service::Custom).uri().is_err());
         let mut f = form(Service::Ssh);
         f.server = "fe80::1".into();
         assert_eq!(f.uri().unwrap(), "sftp://[fe80::1]/");
     }
 
     #[test]
+    fn mount_at_is_the_same_for_all() {
+        for service in Service::ALL {
+            let mut f = form(service);
+            f.follow();
+            assert!(f.mount_at.ends_with("/nas.local"), "{service}");
+            f.remote = "/mnt/tank/Strider Test Share/".into();
+            f.follow();
+            assert_eq!(f.mount_at, "~/Network/Strider Test Share", "{service}");
+            assert_eq!(f.chosen_place(), Ok(None), "{service}");
+            f.mount_at = "~/films/".into();
+            f.mount_chosen = true;
+            f.follow();
+            assert_eq!(f.chosen_place(), Ok(Some(places::home().join("films"))), "{service}");
+            f.mount_at = "films".into();
+            assert!(f.uri().is_err(), "{service}");
+        }
+        let mut f = form(Service::Nfs);
+        assert!(f.uri().is_err(), "nothing to mount");
+        f.remote = "mnt/media".into();
+        f.mount_at = "/home/chris/films".into();
+        f.mount_chosen = true;
+        f.nfs_version = nfs::Version::Three;
+        assert_eq!(f.uri().unwrap(), "nfs://nas.local/mnt/media?at=/home/chris/films&version=3");
+    }
+
+    #[test]
     fn a_failed_connect_keeps_its_answers() {
         let mut f = form(Service::Windows);
-        f.share = "Media".into();
-        f.folder = "nope".into();
+        f.remote = "Media/nope".into();
         f.bookmark = true;
         let uri = f.uri().unwrap();
         let back = f.failed("No such file or directory");

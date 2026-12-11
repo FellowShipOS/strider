@@ -120,6 +120,19 @@ pub fn location_input(_: &Theme, _: text_input::Status) -> text_input::Style {
     }
 }
 
+/// A field that doesn't apply.
+pub fn input_off(theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let p = colours();
+    let faint = mix(c(p.muted), c(p.surface), 0.35);
+    text_input::Style {
+        background: Background::Color(c(p.surface)),
+        border: Border { color: mix(c(p.muted), c(p.surface), 0.7), width: 1.0, radius: 6.0.into() },
+        placeholder: faint,
+        value: faint,
+        ..location_input(theme, status)
+    }
+}
+
 /// An item in the view: tinted when selected.
 pub fn item(selected: bool) -> impl Fn(&Theme) -> container::Style {
     move |_| {

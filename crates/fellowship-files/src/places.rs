@@ -33,7 +33,7 @@ pub fn is_uri(p: &Path) -> bool {
 }
 
 /// Where GVfs's FUSE bridge puts mounted shares: `/run/user/1000/gvfs`.
-fn gvfs_dir() -> Option<PathBuf> {
+pub fn gvfs_dir() -> Option<PathBuf> {
     std::env::var_os("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join("gvfs"))
 }
 
@@ -41,6 +41,9 @@ fn gvfs_dir() -> Option<PathBuf> {
 /// (`/run/user/1000/gvfs/smb-share:server=nas.local,share=media`).
 pub fn gvfs_root(dir: &Path) -> Option<PathBuf> {
     let base = gvfs_dir()?;
+    // Reached through its folder in ~/Network, it's still GVfs's.
+    let real = crate::links::real(dir);
+    let dir = real.as_deref().unwrap_or(dir);
     let rest = dir.strip_prefix(&base).ok()?;
     let first = rest.components().next()?;
     Some(base.join(first))
@@ -64,7 +67,8 @@ pub fn gvfs_label(folder: &str) -> String {
 /// connect the share again instead of naming a folder that's gone once the
 /// share is disconnected.
 pub fn gvfs_uri(dir: &Path) -> Option<String> {
-    gvfs_uri_in(&gvfs_dir()?, dir)
+    let real = crate::links::real(dir);
+    gvfs_uri_in(&gvfs_dir()?, real.as_deref().unwrap_or(dir))
 }
 
 fn gvfs_uri_in(base: &Path, dir: &Path) -> Option<String> {
@@ -128,6 +132,8 @@ pub fn uri_label(uri: &str) -> String {
         return key.rsplit('/').next().unwrap_or(key).to_string();
     }
     let rest = uri.split_once("://").map(|(_, r)| r).unwrap_or(uri);
+    // An NFS share's address goes on to say where it's mounted.
+    let rest = if uri.starts_with(crate::nfs::SCHEME) { rest.split('?').next().unwrap_or(rest) } else { rest };
     let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
     match parts.as_slice() {
         [] => uri.to_string(),
