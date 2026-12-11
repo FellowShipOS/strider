@@ -2,7 +2,7 @@
 
 Strider keeps its own version, apart from FellowshipOS Desktop's.
 
-## Unreleased
+## 0.5.0 (2026-12-11)
 
 - **One Connect to Server for every kind of share**: Windows share, NFS, SSH,
   FTP and WebDAV ask the same things — server, remote folder, the folder here
