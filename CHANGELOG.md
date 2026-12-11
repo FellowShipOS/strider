@@ -2,6 +2,13 @@
 
 Strider keeps its own version, apart from FellowshipOS Desktop's.
 
+## 0.5.1 (2026-12-11)
+
+- **Connect to Server shows only the fields the chosen type uses**: domain
+  for Windows shares, the version for NFS, HTTPS for WebDAV, and no user name
+  for NFS. Fields that didn't apply used to stay, grayed out.
+- Windows shares no longer ask for a port; they use the standard one, 445.
+
 ## 0.5.0 (2026-12-11)
 
 - **One Connect to Server for every kind of share**: Windows share, NFS, SSH,
