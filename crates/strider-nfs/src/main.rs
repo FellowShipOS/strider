@@ -96,11 +96,10 @@ fn mount(who: &Caller, server: &str, share: &str, at: &str, version: &str) -> Re
             let _ = leave(who, &at, true);
         })
     });
-    if done.is_err() {
-        if let Some(made) = made {
+    if done.is_err()
+        && let Some(made) = made {
             let _ = fs::remove_dir(made);
         }
-    }
     done
 }
 
@@ -243,12 +242,11 @@ fn logout(uid: &str) -> Result<(), String> {
     let (theirs, others): (Vec<_>, Vec<_>) = recorded().into_iter().partition(|(u, _)| *u == uid);
     for (_, at) in &theirs {
         let nfs = sys::mounts().iter().rev().find(|m| m.at == *at).is_some_and(|m| matches!(m.kind.as_str(), "nfs" | "nfs4"));
-        if nfs {
-            if let Err(why) = leave(&who, at, true) {
+        if nfs
+            && let Err(why) = leave(&who, at, true) {
                 eprintln!("{why}");
                 continue;
             }
-        }
         if check::in_media(at, &who.name).is_some() {
             let _ = fs::remove_dir(at);
         }
