@@ -5,7 +5,7 @@ use fellowship_theme::fonts::px;
 use std::path::{Path, PathBuf};
 
 use fellowship_focus::{button, text_input};
-use iced::widget::{column, container, mouse_area, row, scrollable, space, stack, text};
+use iced::widget::{column, container, mouse_area, pick_list, row, scrollable, space, stack, text};
 use iced::{Alignment, Element, Length};
 
 use crate::folder::{self, Entry, SortKey};
@@ -210,8 +210,40 @@ fn search_bar<'a>(s: &'a Files, q: &'a crate::search::Search) -> Element<'a, Mes
     if let Some(status) = s.search_status() {
         bar = bar.push(text(status).size(px(13.0)).style(style::muted));
     }
+    let on = s.prefs.search_filters;
+    let label = match q.active_filters() {
+        n if on && n > 0 => format!("Sort and filter \u{b7} {n}"),
+        _ => "Sort and filter".to_string(),
+    };
+    bar = bar.push(button(text(label).size(px(13.0))).padding([4, 12]).style(style::crumb(on)).on_press(Message::Find(Find::ToggleRow)));
     bar = bar.push(button(text("Done").size(px(13.0))).padding([4, 12]).style(style::crumb(false)).on_press(Message::Find(Find::Close)));
-    container(bar).padding([6, 10]).width(Length::Fill).style(style::chrome).into()
+    let bar = container(bar).padding([6, 10]).width(Length::Fill).style(style::chrome);
+    if !on {
+        return bar.into();
+    }
+    // The row under the field: a sort, the filters, and those that wait for
+    // file details, shown and saying why.
+    use crate::search::{KindFilter, SearchSort, SizeFilter, WhenFilter};
+    let later = |label: &'a str| -> Element<'a, Message> {
+        iced::widget::tooltip(
+            button(text(label).size(px(13.0))).padding([3, 10]).style(style::crumb(false)),
+            container(text("Waits for file details, which aren\u{2019}t indexed yet").size(px(12.0))).padding([3, 8]).style(style::menu),
+            iced::widget::tooltip::Position::Bottom,
+        )
+        .into()
+    };
+    let chips = row![
+        pick_list(SearchSort::ALL, Some(q.sort), |v| Message::Find(Find::Sort(v))).text_size(px(13.0)).padding([3, 10]),
+        pick_list(KindFilter::ALL, Some(q.kind), |v| Message::Find(Find::Kind(v))).text_size(px(13.0)).padding([3, 10]),
+        pick_list(WhenFilter::ALL, Some(q.when), |v| Message::Find(Find::When(v))).text_size(px(13.0)).padding([3, 10]),
+        pick_list(SizeFilter::ALL, Some(q.size), |v| Message::Find(Find::Size(v))).text_size(px(13.0)).padding([3, 10]),
+        later("Taken"),
+        later("Artist"),
+        later("Author"),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    column![bar, container(chips).padding(iced::Padding { top: 0.0, right: 10.0, bottom: 8.0, left: 72.0 }).width(Length::Fill).style(style::chrome)].into()
 }
 
 fn location_bar(s: &Files) -> Element<'_, Message> {
@@ -463,7 +495,9 @@ fn icon_view(s: &Files) -> Element<'_, Message> {
 
 fn list_header(s: &Files) -> Element<'_, Message> {
     let heading = |key: SortKey, width: Length| {
-        let mark = if s.folder.sort == key { if s.folder.reverse { "  \u{25b4}" } else { "  \u{25be}" } } else { "" };
+        // Best match first: no column is the sort.
+        let best = s.prefs.search_filters && s.search.as_ref().is_some_and(|q| q.shown && q.sort == crate::search::SearchSort::BestMatch);
+        let mark = if s.folder.sort == key && !best { if s.folder.reverse { "  \u{25b4}" } else { "  \u{25be}" } } else { "" };
         button(text(format!("{}{mark}", key.label())).size(px(13.0))).width(width).padding([5, 8]).style(style::bar_button(false)).on_press(Message::SortBy(key))
     };
     // Searching adds a Location column; it shares the free width with Name.

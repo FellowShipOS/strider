@@ -306,6 +306,7 @@ pub fn items(id: MenuId, s: &Files) -> Vec<Item> {
             item("Side Pane", "F9", Message::ToggleSidePane).check(s.prefs.side_pane).rule(),
             item("Status Bar", "", Message::ToggleStatusBar).check(s.prefs.status_bar),
             item("Show Hidden Files", "Ctrl+H", Message::ToggleHidden).check(s.prefs.show_hidden).rule(),
+            item("Search Sort and Filters", "Shift+Ctrl+F", Message::Find(crate::search::Find::ToggleRow)).check(s.prefs.search_filters),
             item("By Name", "", Message::SortBy(SortKey::Name)).check(f.sort == SortKey::Name).rule(),
             item("By Size", "", Message::SortBy(SortKey::Size)).check(f.sort == SortKey::Size),
             item("By Type", "", Message::SortBy(SortKey::Type)).check(f.sort == SortKey::Type),

@@ -1047,6 +1047,7 @@ dependencies = [
  "serde_json",
  "strider-view",
  "tiny-skia",
+ "tokio",
  "tracing",
  "tracing-subscriber",
  "wayland-backend",

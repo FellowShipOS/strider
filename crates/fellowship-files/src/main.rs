@@ -424,6 +424,9 @@ impl Files {
         self.marquee = None;
         let mut visible: Vec<Entry> = self.all.iter().filter(|e| self.prefs.show_hidden || !e.hidden).cloned().collect();
         folder::sort(&mut visible, self.folder.sort, self.folder.reverse, &self.mime);
+        if let Some(q) = self.search.as_ref().filter(|q| q.shown && self.prefs.search_filters) {
+            q.shape(&mut visible);
+        }
         self.selected = visible.iter().map(|e| keep.contains(&e.name)).collect();
         self.visible = visible;
         self.anchor = self.selected.iter().position(|s| *s);
@@ -822,6 +825,7 @@ impl Files {
             }
             Key::Character("d") if ctrl => Some(Message::Mark(bookmarks::Mark::Add)),
             Key::Character("b") if ctrl => Some(Message::Mark(bookmarks::Mark::Edit)),
+            Key::Character("f" | "F") if ctrl && shift => Some(Message::Find(search::Find::ToggleRow)),
             Key::Character("f") if ctrl => Some(Message::Find(search::Find::Open)),
             Key::Named(Named::F2) => Some(Message::Act(Action::StartRename)),
             // The keyboard's way to the right-click menu.
@@ -1064,6 +1068,10 @@ impl Files {
                 self.scroll_top()
             }
             Message::SortBy(key) => {
+                // A heading chosen while searching: the columns sort.
+                if let Some(q) = &mut self.search {
+                    q.sort = search::SearchSort::Columns;
+                }
                 // From the list's headings: the same heading again reverses.
                 self.set_folder_prefs(|f| {
                     if f.sort == key {

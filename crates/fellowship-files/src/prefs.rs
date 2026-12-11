@@ -88,6 +88,9 @@ pub struct Prefs {
     pub status_bar: bool,
     #[serde(default)]
     pub show_hidden: bool,
+    /// Search's Sort and filter row (off until turned on, Chris 2026-12-11).
+    #[serde(default)]
+    pub search_filters: bool,
 }
 
 fn yes() -> bool {
@@ -96,7 +99,7 @@ fn yes() -> bool {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { folders: HashMap::new(), side_pane: true, status_bar: true, show_hidden: false }
+        Prefs { folders: HashMap::new(), side_pane: true, status_bar: true, show_hidden: false, search_filters: false }
     }
 }
 

@@ -401,6 +401,19 @@ nested session.
   to folders, stays out of `/proc`, `/sys`, `/dev` and shares (unless it
   started in one), and stops at 5,000. Escape, Back or Done ends it; Stop
   stops it.
+  - **With the file index** (fellowship-desktop's `docs/file-index-plan.md`,
+    M3, 2026-12-11): results come as you type, after a 150 ms pause, from
+    `org.fellowship.Index1` on the session bus. Its answer names the folders
+    it doesn't cover (left out, hidden, other drives and shares, changes it
+    hasn't caught up with), and those are walked as before, so nothing is
+    missed; each result is checked on disk first. With no index, or none
+    answering within 3 s, it is the walk alone, on Enter.
+  - **Sort and filter** (Chris, 2026-12-11): a button on the search bar,
+    View ▸ Search Sort and Filters or Shift+Ctrl+F show a row under the
+    field: best match first or the columns' order, and type, modified and
+    size filters; Taken, Artist and Author are there, waiting for file
+    details. Off until turned on, and remembered (`search_filters` in
+    `files.json`). Off, no filter applies.
 - **Properties for drives and shares** (`placeprops.rs`): from a drive or
   share's right-click in the side pane, or Properties on one in Computer or
   Network: type, location or address, device, file system, and a bar of

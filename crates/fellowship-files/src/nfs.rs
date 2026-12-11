@@ -183,7 +183,7 @@ fn mount_line(line: &str) -> Option<Share> {
 }
 
 /// mountinfo writes a space as `\040`.
-fn octal(s: &str) -> String {
+pub fn octal(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;

@@ -2,6 +2,18 @@
 
 Strider keeps its own version, apart from FellowshipOS Desktop's.
 
+## Unreleased
+
+- **Search uses the file index** when `fellowship-indexd` is running:
+  results come as you type, and folders the index doesn't cover are still
+  looked through, so nothing is missed. Without it, search is as before.
+- **Sort and filter** for search: best match first, and filters for type,
+  date modified and size. Off until turned on with the button on the search
+  bar, View ▸ Search Sort and Filters or Shift+Ctrl+F.
+- **Search no longer goes into network shares mounted below where it
+  started**, such as NFS shares in `~/Network`, so a share that stopped
+  answering can't hold it up. A share's own folder is still found by name.
+
 ## 0.5.1 (2026-12-11)
 
 - **Connect to Server shows only the fields the chosen type uses**: domain

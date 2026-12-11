@@ -20,6 +20,7 @@ resvg = "0.45"
 tiny-skia = "0.11"
 gio = "0.18"
 zbus = { version = "5", default-features = false, features = ["tokio"] }
+tokio = { version = "1", features = ["time"] }
 iced = { version = "0.14", features = ["advanced", "image", "svg", "tokio"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }
 png = "0.18"
@@ -35,3 +36,6 @@ tracing-subscriber.workspace = true
 [[bin]]
 name = "fellowship-files"
 path = "src/main.rs"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "time"] }
