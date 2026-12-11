@@ -2,7 +2,7 @@
 
 Strider keeps its own version, apart from FellowshipOS Desktop's.
 
-## Unreleased
+## 0.6.0 (2026-12-11)
 
 - **Search uses the file index** when `fellowship-indexd` is running:
   results come as you type, and folders the index doesn't cover are still
