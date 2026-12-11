@@ -72,8 +72,8 @@ pub struct Question {
     pub choices: Vec<String>,
 }
 
-/// What Connect to Server connects to. The form is the same for all of them
-/// (Chris, 2026-12-10); what one doesn't use is grayed out, with why.
+/// What Connect to Server connects to. The form asks all of them the same
+/// things in the same places, and shows only what the chosen kind uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Service {
     #[default]
@@ -87,21 +87,26 @@ pub enum Service {
 impl Service {
     pub const ALL: [Service; 5] = [Service::Windows, Service::Nfs, Service::Ssh, Service::Ftp, Service::WebDav];
 
-    /// Why it has no user name, or none.
-    pub fn no_user(self) -> Option<&'static str> {
-        (self == Service::Nfs).then_some("NFS goes by this computer\u{2019}s address instead")
+    /// The fields only some kinds use; the form shows just those that apply.
+    pub fn has_user(self) -> bool {
+        self != Service::Nfs
     }
 
-    pub fn no_port(self) -> Option<&'static str> {
-        (self == Service::Nfs).then_some("NFS finds its own")
+    pub fn has_domain(self) -> bool {
+        self == Service::Windows
     }
 
-    pub fn no_domain(self) -> Option<&'static str> {
-        (self != Service::Windows).then_some("Only for Windows shares")
+    /// NFS finds its own, and a Windows share's is as good as always 445.
+    pub fn has_port(self) -> bool {
+        !matches!(self, Service::Nfs | Service::Windows)
     }
 
-    pub fn no_version(self) -> Option<&'static str> {
-        (self != Service::Nfs).then_some("Only for NFS")
+    pub fn has_version(self) -> bool {
+        self == Service::Nfs
+    }
+
+    pub fn has_secure(self) -> bool {
+        self == Service::WebDav
     }
 
     pub fn remote_hint(self) -> &'static str {
@@ -228,7 +233,7 @@ impl ConnectForm {
             let path = format!("/{}", remote().collect::<Vec<_>>().join("/"));
             return Ok(nfs::Share { server: server.to_string(), path, at, version: self.nfs_version }.uri());
         }
-        let port = self.port.trim();
+        let port = if self.service.has_port() { self.port.trim() } else { "" };
         if !port.is_empty() && port.parse::<u16>().is_err() {
             return Err("The port is a number from 1 to 65535.".into());
         }
@@ -856,6 +861,8 @@ mod tests {
         f.service = Service::Ssh;
         f.port = "2222".into();
         assert_eq!(f.uri().unwrap(), "sftp://chris@nas.local:2222/Media/Films/2024/");
+        f.service = Service::Windows;
+        assert_eq!(f.uri().unwrap(), "smb://HOME;chris@nas.local/Media/Films/2024/", "a port typed for SSH");
         let f = form(Service::Ftp);
         assert_eq!(f.uri().unwrap(), "ftp://nas.local/");
         let mut f = form(Service::WebDav);

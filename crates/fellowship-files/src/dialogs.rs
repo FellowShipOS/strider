@@ -166,8 +166,18 @@ fn secondary<'a>(label: &'a str, msg: Message) -> Element<'a, Message> {
 
 /// A dialog in the middle of a dimmed window.
 fn modal<'a>(body: Element<'a, Message>, width: f32) -> Element<'a, Message> {
+    modal_at(body, width, None)
+}
+
+/// `top` is how far down the window it starts; centred without one.
+fn modal_at<'a>(body: Element<'a, Message>, width: f32, top: Option<f32>) -> Element<'a, Message> {
     let scrim = mouse_area(container(space()).width(Length::Fill).height(Length::Fill).style(style::scrim)).on_press(Message::Act(Action::CloseContext));
-    stack![scrim, container(container(body).width(width).padding(22).style(style::menu)).center(Length::Fill)].into()
+    let place = container(container(body).width(width).padding(22).style(style::menu)).center(Length::Fill);
+    let place = match top {
+        Some(top) => place.align_y(Alignment::Start).padding(iced::Padding { top, ..Default::default() }),
+        None => place,
+    };
+    stack![scrim, place].into()
 }
 
 fn names(paths: &[std::path::PathBuf]) -> String {
@@ -480,7 +490,8 @@ pub fn question(s: &Files) -> Option<Element<'_, Message>> {
 }
 
 /// Old Nautilus's "Connect to Server", with one form for every kind of
-/// server: a field a kind doesn't use is grayed out and says why.
+/// server. What they share comes first and stays put; below it are only the
+/// fields the chosen kind uses. Anything typed for another kind is kept.
 pub fn connect(s: &Files) -> Option<Element<'_, Message>> {
     let f = s.connect.as_ref()?;
     let service = f.service;
@@ -488,27 +499,6 @@ pub fn connect(s: &Files) -> Option<Element<'_, Message>> {
     let input = |hint: &'static str, value: &str, which: Field| {
         text_input(hint, value).on_input(move |v| Message::Net(Net::ConnectField(which, v))).on_submit(Message::Net(Net::ConnectSubmit)).style(style::location_input).padding([5, 8]).size(px(14.0))
     };
-    let off = |why: &'static str| text_input(why, "").style(style::input_off).padding([5, 8]).size(px(14.0));
-    // What was typed for another kind is kept, not shown, while it's off.
-    let maybe = |no: Option<&'static str>, hint: &'static str, value: &str, which: Field| match no {
-        Some(why) => off(why),
-        None => input(hint, value, which),
-    };
-    let version: Element<'_, Message> = match service.no_version() {
-        Some(why) => off(why).into(),
-        None => pick_list(crate::nfs::Version::ALL, Some(f.nfs_version), |v| Message::Net(Net::ConnectVersion(v))).text_size(px(13.0)).padding([5, 8]).into(),
-    };
-    let webdav = service == Service::WebDav;
-    let secure = checkbox(webdav && !f.plain)
-        .label(if webdav { "Secure connection (HTTPS)" } else { "Secure connection (HTTPS): only for WebDAV" })
-        .on_toggle_maybe(webdav.then_some(|v| Message::Net(Net::ConnectSecure(v))))
-        .style(move |t: &iced::Theme, status| {
-            let usual = iced::widget::checkbox::primary(t, status);
-            let faint = style::mix(style::c(style::colours().muted), style::c(style::colours().surface), 0.35);
-            iced::widget::checkbox::Style { text_color: if webdav { usual.text_color } else { Some(faint) }, ..usual }
-        })
-        .size(16)
-        .text_size(px(13.0));
     let browse = button(text("Browse\u{2026}").size(px(13.0))).padding([5, 12]).style(style::crumb(false)).on_press(Message::Net(Net::ConnectBrowse));
     let field = |words: &'static str, what: Element<'static, Message>| row![label(words), what].spacing(10).align_y(Alignment::Center);
     let user_hint = if service == Service::Ftp { "Leave empty for a public server" } else { "" };
@@ -518,14 +508,23 @@ pub fn connect(s: &Files) -> Option<Element<'_, Message>> {
         field("Server", input("nas.local", &f.server, Field::Server).id(crate::net::CONNECT_SERVER_ID).into()),
         field("Remote folder", input(service.remote_hint(), &f.remote, Field::Remote).into()),
         row![label("Mount at"), input("A folder on this computer", &f.mount_at, Field::MountAt), browse].spacing(10).align_y(Alignment::Center),
-        field("User name", maybe(service.no_user(), user_hint, &f.user, Field::User).into()),
-        text("Options").size(px(13.0)).style(style::heading),
-        field("Domain", maybe(service.no_domain(), "", &f.domain, Field::Domain).into()),
-        field("Port", maybe(service.no_port(), "", &f.port, Field::Port).into()),
-        row![label("NFS version"), version].spacing(10).align_y(Alignment::Center),
-        secure,
     ]
     .spacing(10);
+    if service.has_user() {
+        body = body.push(field("User name", input(user_hint, &f.user, Field::User).into()));
+    }
+    if service.has_domain() {
+        body = body.push(field("Domain", input("", &f.domain, Field::Domain).into()));
+    }
+    if service.has_port() {
+        body = body.push(field("Port", input("", &f.port, Field::Port).into()));
+    }
+    if service.has_version() {
+        body = body.push(field("NFS version", pick_list(crate::nfs::Version::ALL, Some(f.nfs_version), |v| Message::Net(Net::ConnectVersion(v))).text_size(px(13.0)).padding([5, 8]).into()));
+    }
+    if service.has_secure() {
+        body = body.push(checkbox(!f.plain).label("Secure connection (HTTPS)").on_toggle(|v| Message::Net(Net::ConnectSecure(v))).size(16).text_size(px(13.0)));
+    }
     if let Some(why) = &f.error {
         body = body.push(text(why.clone()).size(px(13.0)).style(iced::widget::text::danger));
     }
@@ -536,9 +535,13 @@ pub fn connect(s: &Files) -> Option<Element<'_, Message>> {
         body = body.push(field("Bookmark name", input("", &f.bookmark_name, Field::BookmarkName).into()));
     }
     body = body.push(row![space().width(Length::Fill), secondary("Cancel", Message::Net(Net::ConnectCancel)), primary("Connect", Message::Net(Net::ConnectSubmit))].spacing(10));
-    // In a small window, the form scrolls.
-    let room = (s.height - 110.0).max(200.0);
-    Some(modal(container(scrollable(container(body).padding(iced::Padding { right: 12.0, ..Default::default() }))).max_height(room).into(), 520.0))
+    // The form grows and shrinks with the kind, so it hangs from a fixed top:
+    // centred, the box would jump from under the pointer. In a small window
+    // it scrolls.
+    let top = ((s.height - 480.0) / 2.0).max(24.0);
+    let room = (s.height - top - 68.0).max(200.0);
+    let form = container(scrollable(container(body).padding(iced::Padding { right: 12.0, ..Default::default() }))).max_height(room);
+    Some(modal_at(form.into(), 520.0, Some(top)))
 }
 
 /// Edit Bookmarks (Ctrl+B): the list on the left, the chosen one's name and
