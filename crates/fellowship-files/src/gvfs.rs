@@ -525,6 +525,9 @@ fn explain(uri: &str, e: &glib::Error) -> String {
     if e.matches(gio::IOErrorEnum::FailedHandled) || e.matches(gio::IOErrorEnum::Cancelled) {
         return String::new();
     }
+    if e.matches(gio::IOErrorEnum::NotFound) {
+        return format!("Couldn\u{2019}t find \u{201c}{uri}\u{201d}. Check the spelling of the share and folder names.");
+    }
     format!("Couldn\u{2019}t open \u{201c}{uri}\u{201d}: {}", e.message())
 }
 

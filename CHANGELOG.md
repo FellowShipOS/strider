@@ -2,6 +2,12 @@
 
 Strider keeps its own version, apart from FellowshipOS Desktop's.
 
+## Unreleased
+
+- **Connect to Server says why it failed**: a wrong folder, share or server
+  brings the dialog back as it was filled in, with the reason in it. It used
+  to close at once and leave the reason in the status bar for five seconds.
+
 ## 0.4.0 (2026-12-07)
 
 - **Open With shows an app's chosen icon** (FellowshipOS Desktop RC1 G2):

@@ -528,7 +528,7 @@ pub fn connect(s: &Files) -> Option<Element<'_, Message>> {
         }
     }
     if let Some(why) = &f.error {
-        body = body.push(text(why.clone()).size(px(13.0)).style(style::muted));
+        body = body.push(text(why.clone()).size(px(13.0)).style(iced::widget::text::danger));
     }
     // Old Nautilus's "Add bookmark": the share is in the side pane and the
     // Bookmarks menu from then on, and connects again from there.

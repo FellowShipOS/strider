@@ -221,6 +221,9 @@ pub struct Files {
     pub password: Option<net::PasswordPrompt>,
     pub question: Option<net::Question>,
     pub connect: Option<net::ConnectForm>,
+    /// Connect to Server's answers while it connects, so a failure can bring
+    /// the dialog back with the reason in it.
+    pub connecting: Option<(u64, net::ConnectForm)>,
     pub open_with: Option<apps::Chooser>,
     pub apps: apps::Cache,
     // Milestone 4: bookmarks, tabs, search.
@@ -348,6 +351,7 @@ impl Files {
             password: None,
             question: None,
             connect: None,
+            connecting: None,
             open_with: None,
             apps: apps::Cache::default(),
             marks: None,

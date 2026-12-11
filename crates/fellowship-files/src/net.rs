@@ -151,6 +151,12 @@ fn escape(part: &str) -> String {
 }
 
 impl ConnectForm {
+    /// The same answers, with why they didn't work.
+    fn failed(mut self, why: &str) -> Self {
+        self.error = Some(why.to_string());
+        self
+    }
+
     /// The location the form describes: `smb://WORKGROUP;chris@nas/media/`.
     pub fn uri(&self) -> Result<String, String> {
         if self.service == Service::Custom {
@@ -425,13 +431,17 @@ impl Files {
                             uri: uri.clone(),
                             label: Some(f.bookmark_name.trim().to_string()).filter(|n| !n.is_empty()),
                         });
-                        self.connect = None;
+                        let form = self.connect.take();
                         self.notice(format!("Connecting to {uri}\u{2026}"));
                         let task = self.go(PathBuf::from(uri));
                         // Bookmarked once the share has opened, so a typo
                         // doesn't leave a bookmark that goes nowhere.
                         self.bookmark_on_connect = match (mark, &self.pending) {
                             (Some(m), Some((req, _, _))) => Some((*req, m)),
+                            _ => None,
+                        };
+                        self.connecting = match (form, &self.pending) {
+                            (Some(form), Some((req, _, _))) => Some((*req, form)),
                             _ => None,
                         };
                         task
@@ -480,10 +490,26 @@ impl Files {
                 self.refresh_place();
                 Task::none()
             }
-            gvfs::Event::Local { req, path } => match self.take_pending(req) {
-                Some((_, hist)) => self.visit(path, hist),
-                None => Task::none(),
-            },
+            gvfs::Event::Local { req, path } => {
+                let Some((asked, hist)) = self.take_pending(req) else {
+                    self.take_connecting(req);
+                    return Task::none();
+                };
+                let task = self.visit(path.clone(), hist);
+                // Mounted, but the folder may still refuse to be read.
+                if self.dir == path {
+                    self.take_connecting(req);
+                    self.connected(req);
+                } else {
+                    let why = match &self.notice {
+                        Some((words, _)) => words.clone(),
+                        None => format!("Couldn\u{2019}t open \u{201c}{}\u{201d}.", asked.display()),
+                    };
+                    self.forget_bookmark(req);
+                    self.connect_failed(req, &why);
+                }
+                task
+            }
             gvfs::Event::Listed { req, uri, items, note } => {
                 let Some((asked, hist)) = self.take_pending(req) else { return Task::none() };
                 tracing::info!(%uri, items = items.len(), "listed");
@@ -496,14 +522,20 @@ impl Files {
                     let all = Self::remote_entries(&items, &self.mime);
                     self.arrive(PathBuf::from(uri), all, hist, note);
                 }
+                self.take_connecting(req);
+                self.connected(req);
                 Task::none()
             }
             gvfs::Event::Failed { req, uri, why } => {
-                if self.bookmark_on_connect.as_ref().is_some_and(|(r, _)| *r == req) {
-                    self.bookmark_on_connect = None;
-                }
-                let Some((asked, hist)) = self.take_pending(req) else { return Task::none() };
+                self.forget_bookmark(req);
+                let Some((asked, hist)) = self.take_pending(req) else {
+                    self.take_connecting(req);
+                    return Task::none();
+                };
                 tracing::info!(%uri, %why, "couldn't open");
+                if self.connect_failed(req, &why) {
+                    return Task::none();
+                }
                 if asked == std::path::Path::new(places::NETWORK) {
                     self.network_asked = None;
                     // The NAS machines can still be listed; say why the rest can't.
@@ -556,11 +588,36 @@ impl Files {
     }
 
     fn take_pending(&mut self, req: u64) -> Option<(PathBuf, Hist)> {
-        self.connected(req);
         match &self.pending {
             Some((r, _, _)) if *r == req => self.pending.take().map(|(_, d, h)| (d, h)),
             _ => None,
         }
+    }
+
+    /// The Connect to Server form this request came from, if it did.
+    fn take_connecting(&mut self, req: u64) -> Option<ConnectForm> {
+        self.connecting.take_if(|(r, _)| *r == req).map(|(_, form)| form)
+    }
+
+    fn forget_bookmark(&mut self, req: u64) {
+        self.bookmark_on_connect.take_if(|(r, _)| *r == req);
+    }
+
+    /// Connect to Server didn't get there: bring its dialog back as it was
+    /// filled in, with the reason. Says whether the request was the dialog's.
+    fn connect_failed(&mut self, req: u64, why: &str) -> bool {
+        let Some(form) = self.take_connecting(req) else { return false };
+        if why.is_empty() {
+            // Cancelled at the password prompt, or GVfs already said why.
+            self.notice("Not connected.");
+        } else if self.connect.is_some() {
+            // Already filling in another one: leave that alone.
+            self.notice(why);
+        } else {
+            self.notice = None;
+            self.connect = Some(form.failed(why));
+        }
+        true
     }
 
     /// Network's own listing hasn't answered in a while: say so rather than
@@ -630,6 +687,19 @@ mod tests {
         let mut f = form(Service::Ssh);
         f.server = "fe80::1".into();
         assert_eq!(f.uri().unwrap(), "sftp://[fe80::1]/");
+    }
+
+    #[test]
+    fn a_failed_connect_keeps_its_answers() {
+        let mut f = form(Service::Windows);
+        f.share = "Media".into();
+        f.folder = "nope".into();
+        f.bookmark = true;
+        let uri = f.uri().unwrap();
+        let back = f.failed("No such file or directory");
+        assert_eq!(back.error.as_deref(), Some("No such file or directory"));
+        assert_eq!(back.uri().unwrap(), uri);
+        assert!(back.bookmark);
     }
 
     #[test]
